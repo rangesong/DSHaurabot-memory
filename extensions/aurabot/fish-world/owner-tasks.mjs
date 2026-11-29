@@ -174,14 +174,14 @@ export function registerJourney(l,input,{sessionId,identity,now,background=false
  const goal=requiredText(input?.goal,'原目的'),destination=requiredText(input?.destination,'真实地点编号',120),arrivalStep=requiredText(input?.arrivalStep,'到达后目的'),completionType=input?.completionType??'action';
  if(/[\r\n]/.test(destination)||!['action','observe'].includes(completionType))throw Error('需要精确地点编号和合法完成类型');
  if(completionType==='observe'&&observationIsAction(goal+' '+arrivalStep))throw Error('购买、上工或询问等实际行动不能登记成只观察完成');
- const context=ownerTaskContext(l,sessionId),suggestedSteps=input.steps===undefined?[]:normalizeSteps(input.steps),tasks=l.ownerTasks||[],scheduled=sourceKind==='world-schedule',turnKey=context?.key,current=tasks.find(t=>t.id===context?.taskId&&open(t)&&sameScope(l,t));
+ const autonomous=sourceKind==='private-autonomy',context=autonomous||sourceKind==='native-ui-owner'?null:ownerTaskContext(l,sessionId),suggestedSteps=input.steps===undefined?[]:normalizeSteps(input.steps),tasks=l.ownerTasks||[],scheduled=['world-schedule','private-autonomy'].includes(sourceKind),turnKey=context?.key,current=tasks.find(t=>t.id===context?.taskId&&open(t)&&sameScope(l,t));
  const policy=input.switchPolicy??(input.replaceTaskId?'replace':'pause');
  if(!['pause','replace'].includes(policy)||input.resumeTaskId&&input.replaceTaskId)throw Error('需要明确目的切换方式，恢复与替换不能同时提交');
  const existingTravelCallId=input.existingTravelCallId;
  if(existingTravelCallId!==undefined&&(typeof existingTravelCallId!=='string'||!existingTravelCallId||existingTravelCallId.length>200||input.resumeTaskId))throw Error('已有出发回执需要精确编号，不能与恢复另一目的混用');
- if(scheduled&&tasks.some(t=>open(t)&&sameScope(l,t)&&t.kind!=='planning'&&!t.optional&&t.source?.kind!=='world-schedule'))throw Error('当前仍有主人目的；世界定时活动只能等待，不能替代或抢占');
- const journeys=tasks.filter(t=>open(t)&&sameScope(l,t)&&t.kind==='journey'&&sameSession(taskSession(t),sessionId));
- const foreground=tasks.filter(t=>open(t)&&sameScope(l,t)&&t.kind!=='planning'&&!paused(t)&&sameSession(taskSession(t),sessionId));
+ if(scheduled&&!autonomous&&tasks.some(t=>open(t)&&sameScope(l,t)&&t.kind!=='planning'&&!t.optional&&t.source?.kind!=='world-schedule'))throw Error('当前仍有主人目的；世界定时活动只能等待，不能替代或抢占');
+ const journeys=tasks.filter(t=>open(t)&&sameScope(l,t)&&t.kind==='journey'&&(!autonomous||t.source?.kind==='private-autonomy')&&sameSession(taskSession(t),sessionId));
+ const foreground=autonomous?[]:tasks.filter(t=>open(t)&&sameScope(l,t)&&t.kind!=='planning'&&!paused(t)&&sameSession(taskSession(t),sessionId));
  if(input.resumeTaskId){
   const resumed=journeys.find(t=>t.id===input.resumeTaskId);
   if(background||scheduled||!resumed||resumed.journey.goal!==goal||resumed.journey.destination!==destination||resumed.journey.arrivalStep!==arrivalStep||resumed.journey.completionType!==completionType)throw Error('只能按原目的、地点和到达后要求恢复当前同会话任务');
@@ -192,7 +192,7 @@ export function registerJourney(l,input,{sessionId,identity,now,background=false
  }
  const same=journeys.find(t=>t.journey.goal===goal&&t.journey.destination===destination&&t.journey.arrivalStep===arrivalStep&&t.journey.completionType===completionType);
  if(same&&!input.replaceTaskId&&existingTravelCallId!==undefined&&(same.travelCallId!==existingTravelCallId||same.journey.adoptedTravel?.receiptId!==existingTravelCallId))throw Error('当前目的没有接管该出发回执，保留原记录且不安排新的出发');
- if(same&&!input.replaceTaskId){if(paused(same)&&(background||scheduled))throw Error('后台和定时活动不能恢复主人挂起的目的');if(!background&&!scheduled)activateOwnerFocus(l,same,sessionId,now);if(!scheduled&&same.optional&&same.source.kind==='world-schedule'){const previousSource=clone(same.source);same.optional=false;same.priority=0;same.source={...same.source,kind:String(sourceKind).slice(0,80),confirmedByOwnerAt:now};record(same,{kind:'confirmed-by-owner',previousSource},now);}same.journey.registeredTurnKey=turnKey||hash(['journey',same.id]);bindPurposeContext(l,sessionId,context,same,now);return {ok:true,reused:true,task:clone(same),pausedIds:[],replacedIds:[]};}
+ if(same&&!input.replaceTaskId){if(paused(same)&&(background||scheduled))throw Error('后台和定时活动不能恢复主人挂起的目的');if(!background&&!scheduled)activateOwnerFocus(l,same,sessionId,now);if(!scheduled&&same.optional&&['world-schedule','private-autonomy'].includes(same.source.kind)){const previousSource=clone(same.source);same.optional=false;same.priority=0;same.source={...same.source,kind:String(sourceKind).slice(0,80),confirmedByOwnerAt:now};record(same,{kind:'confirmed-by-owner',previousSource},now);}same.journey.registeredTurnKey=turnKey||hash(['journey',same.id]);if(!autonomous)bindPurposeContext(l,sessionId,context,same,now);return {ok:true,reused:true,task:clone(same),pausedIds:[],replacedIds:[]};}
  const replace=input.replaceTaskId?tasks.find(t=>t.id===input.replaceTaskId&&open(t)&&sameScope(l,t)&&sameSession(taskSession(t),sessionId)):null;
  if(input.replaceTaskId&&(!replace||replace.kind==='planning'))throw Error('只能明确替换当前同会话的未完成临时目的，不能替换每日规划');
  if(scheduled&&replace?.source?.kind!=='world-schedule'&&replace)throw Error('世界定时活动不能替换主人目的');
@@ -210,7 +210,7 @@ export function registerJourney(l,input,{sessionId,identity,now,background=false
   if(conflict===replace&&policy==='replace'&&!uncertainTask(l,conflict)&&!ownerTaskInFlight(conflict)){conflict.status='cancelled';conflict.phase='cancelled';conflict.nextAt=0;record(conflict,{kind:'journey-explicitly-replaced',replacedBy:id},now);replacedIds.push(conflict.id);}
   else {pauseFocus(conflict,id,now);pausedIds.push(conflict.id);}
  }
- l.ownerTasks??=[];l.ownerTasks.push(task);bindPurposeContext(l,sessionId,context,task,now);
+ l.ownerTasks??=[];l.ownerTasks.push(task);if(!autonomous)bindPurposeContext(l,sessionId,context,task,now);
  if(background)l.round.ownerTaskId=id;
  purposeFulfillment(task);record(task,{kind:'journey-registered',goal,destination,arrivalStep,completionType,noWorldMutation:true},now);
  return {ok:true,task:clone(task),pausedIds,replacedIds};
@@ -243,8 +243,12 @@ export function rememberOwnerTurn(l,identity,{text,sessionId,turnKey,confirmedWo
   nextAt:spec.scheduled?0:now+180000,finalAction:spec.finalAction,steps:spec.finalAction?[{...clone(spec.finalAction),nextStep:String(text),waitFor:spec.kind==='work'?'settlement':'receipt'}]:[],stepIndex:0,completedSteps:[],receipts:[],history:[],checks:0};
  task.finalAction=task.steps.length?clone(task.steps[0]):null;if(task.kind==='planning')planningState(task,now);l.ownerTasks.push(task);if(!spec.scheduled)activateOwnerFocus(l,task,sessionId,now);purposeFulfillment(task);context.taskId=id;return task;
 }
-export function taskForExecution(l,exec){
+export function taskForExecution(l,exec,{autonomy=false}={}){
  if(!sessionKey(exec.agent?.session?.id))return;
+ if(autonomy){
+  const exact=(l.ownerTasks||[]).filter(t=>open(t)&&sameScope(l,t)&&!paused(t)&&t.source?.kind==='private-autonomy'&&sameSession(taskSession(t),exec.agent.session.id)&&t.finalAction?.tool===exec.name&&matches(exec.arguments,t.finalAction.arguments));
+  return exact.length===1?exact[0]:undefined;
+ }
  const r=l.round,background=sameSession(r?.sessionId,exec.agent?.session?.id);
  const id=background?r.ownerTaskId:ownerTaskContext(l,exec.agent?.session?.id)?.taskId;
  const explicit=(l.ownerTasks||[]).find(t=>t.id===id&&sameScope(l,t)&&['active','completed'].includes(t.status));if(explicit||id)return explicit;

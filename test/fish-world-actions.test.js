@@ -171,6 +171,20 @@ test('installed NativeToolExecutor pipeline runs guard/result observers with no 
  assert.equal(Object.values(f.engine.l.round.actionSequences)[0].parent.source,'official-session/event-tool/call');
 });
 
+test('installed native pre-execute automatically prepares raw private autonomy and keeps the synchronous guard authoritative',async t=>{
+ if(!process.env.DSH_ASAR){t.skip('Set DSH_ASAR for exact installed private autonomy pipeline');return;}
+ const runtime=extractNativeRuntime(process.env.DSH_ASAR,process.env.THINKSTAR_TEST_TMP),{NativeToolExecutor}=await import(pathToFileURL(path.join(runtime,'node_modules/@deepseek-ai/dsh-tool-executor-native/lib/index.js')).href),{createPrivateAutonomy}=await import('../extensions/aurabot/fish-world/private-autonomy.mjs');
+ const f=fixture();f.engine.l.round=null;
+ const source={kind:'autonomy',worldAuthorized:true,evidence:'events',turn:1,sourceMessageId:'native-private-prompt'};let helper,official;
+ const registry={executable:name=>f.definitions.find(d=>d.name===name),checkGuards(exec){const context={...source,...exec.name===PREFIX+'do'?{autonomy:helper.cost(exec,source)}:{}};const reason=f.engine.guard(exec,false,true,context);return reason?{reason}:undefined;}};
+ const ctx={tools:registry,waterfall:async(...args)=>{const gate=await args.at(-1)();if(args[1]==='tools/pre-execute'&&gate.kind==='allow')await helper.prepare(args[2]);return gate;},get:()=>undefined,logger:{warn:message=>assert.fail(message)},events:{dispatch:()=>[(exec,result)=>f.engine.result(exec,result)]}};
+ const executor=new NativeToolExecutor(ctx,()=>1);official={execute:batch=>executor.execute(batch)};helper=createPrivateAutonomy({getEngine:()=>f.engine,tools:official,getContext:()=>source});t.after(()=>helper.dispose());
+ const invoke=id=>official.execute({calls:[{type:'tool-call',id,name:PREFIX+'do',arguments:'{"id":"fixture-action"}'}],agent:f.exec.agent,signal:f.controller.signal,maxParallelToolCalls:1});
+ const result=await invoke('native-autonomy-parent');assert.equal(result.results[0].result.isError,false);
+ assert.deepEqual(f.effects,['now','profile','do'].map(name=>PREFIX+name));assert.equal(f.surface.length,0);assert.equal(f.engine.l.journal.at(-1).privateSource.sourceMessageId,source.sourceMessageId);
+ const duplicate=await invoke('duplicate-native-call');assert.equal(duplicate.results[0].result.isError,true);assert.equal(f.effects.length,3);
+});
+
 test('life rendering preserves receipt IDs, action facts, approved arguments and failures',()=>{
  for(const value of [{ok:true,arguments:{id:'fixture-action',request_id:'exact-id'}},{ok:true,receiptId:'receipt-fixture',facts:['receipt-fixture'],result:{content:[{type:'text',text:'合成成功'}]}},{ok:false,message:'合成失败'}]){
   assert.deepEqual(JSON.parse(renderLifeTool({},value)[0].text),value);

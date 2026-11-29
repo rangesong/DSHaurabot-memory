@@ -68,10 +68,14 @@ export function allowsExplicitWorldSchedule(source){
   });
  });
 }
-function classify(message,{allowWorldSchedule},basis){
+function classify(message,{allowWorldSchedule,allowPrivateAutonomy},basis){
  const source=message?.source;
  if(!plain(source))return {...unknown('missing-user-source',basis.evidence),...basis};
  if(source.kind==='aurabot'&&source.speaker?.role==='owner'&&source.speaker?.chat==='private')return {kind:'owner',worldAuthorized:true,reason:'current-private-owner-source',...basis};
+ // The host also treats a direct panel request as owner input. Autonomous
+ // prompts remain distinct so they cannot inherit owner-only control tools.
+ if(source.kind==='user'&&typeof source.rpcId==='string'&&source.rpcId.trim())return {kind:'owner',worldAuthorized:true,reason:'current-private-ui-source',...basis};
+ if(allowPrivateAutonomy===true&&source.kind==='aurabot'&&source.speaker?.role==='guest'&&source.speaker?.chat==='private')return {kind:'autonomy',worldAuthorized:true,reason:'current-private-autonomy-source',...basis};
  if(source.kind!=='schedule')return {...unknown('non-owner-user-source',basis.evidence),...basis};
  const records=reminders(message);let allowed=false;
  if(records&&typeof allowWorldSchedule==='function'){
@@ -81,9 +85,10 @@ function classify(message,{allowWorldSchedule},basis){
 }
 /** Read origin from the current turn, never from quoted headers or old owner text.
  * Owned fish background sessions keep their existing guard and bypass this private
- * route helper. No event, inbox, surface, model or configuration is changed here.
+ * route helper. Private host autonomy must be explicitly enabled by its caller.
+ * No event, inbox, surface, model or configuration is changed here.
  */
-export function worldTurnContext(exec,{ownerChatId,chatOfSession,allowWorldSchedule}={}){
+export function worldTurnContext(exec,{ownerChatId,chatOfSession,allowWorldSchedule,allowPrivateAutonomy=false}={}){
  const session=exec?.agent?.session;
  if(!session||typeof session.id!=='string'||!session.id||typeof ownerChatId!=='string'||!/^private:.+/.test(ownerChatId)||typeof chatOfSession!=='function')return unknown('private-route-unavailable');
  if(exec.signal?.aborted)return unknown('execution-aborted');
@@ -100,7 +105,7 @@ export function worldTurnContext(exec,{ownerChatId,chatOfSession,allowWorldSched
     const event=current.events[index];if(event.type!=='user/message')continue;
     const message=event.data;
     if(contextKinds.has(message?.source?.kind))continue;
-    return classify(message,{allowWorldSchedule},{evidence:'events',turn:current.turn,sourceSeq:event.seq,sourceMessageId:message?.id||'',callRecorded:exact>=0});
+    return classify(message,{allowWorldSchedule,allowPrivateAutonomy},{evidence:'events',turn:current.turn,sourceSeq:event.seq,sourceMessageId:message?.id||'',callRecorded:exact>=0});
    }
    return unknown('no-user-source-in-current-turn','events');
   }
@@ -110,7 +115,7 @@ export function worldTurnContext(exec,{ownerChatId,chatOfSession,allowWorldSched
   const messages=session.deriveMessages();if(!Array.isArray(messages))return unknown('invalid-derived-messages','derived');
   for(let index=messages.length-1;index>=Math.max(0,messages.length-8192);index--){
    const message=messages[index];if(message?.role!=='user'||contextKinds.has(message.source?.kind))continue;
-   return classify(message,{allowWorldSchedule},{evidence:'derived',turn:null,sourceMessageId:message.id||'',callRecorded:false});
+   return classify(message,{allowWorldSchedule,allowPrivateAutonomy},{evidence:'derived',turn:null,sourceMessageId:message.id||'',callRecorded:false});
   }
   return unknown('no-retained-user-source','derived');
  }catch{return unknown('source-read-failed');}

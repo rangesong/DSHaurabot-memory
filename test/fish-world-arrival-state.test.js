@@ -35,12 +35,13 @@ test('a newer world_now that still reports travel blocks both further activity a
  assert.match(guarded(f),/真实到达/);assert.match(guarded(f,'go',{place:'home'}),/真实到达/);
 });
 
-test('a newly observed long activity retains protection and only real work permits task-*',()=>{
+test('a newly observed activity leaves the world to accept or reject offered actions',()=>{
  const f=fixture(observed({location:'合成店',activity:'在合成店打零工（10:00 下班；处理了 0 件活，没顾上 0 件）'}));
- assert.match(guarded(f,'go',{place:'home'}),/真实结束/);
- assert.match(guarded(f,'do',{id:'work'}),/真实结束/);
+  assert.equal(guarded(f,'go',{place:'home'}),undefined);
+  assert.equal(guarded(f,'do',{id:'work'}),undefined);
  assert.equal(guarded(f,'do',{id:'task-4'}),undefined);
- const tea=fixture(observed({activity:'喝合成茶（10:00 结束）'}));assert.match(guarded(tea,'do',{id:'task-4'}),/真实结束/);
+  const tea=fixture(observed({activity:'喝合成茶（10:00 结束）'}));assert.equal(guarded(tea,'do',{id:'task-4'}),undefined);
+  const sleep=fixture(observed({activity:'睡觉（起床 world_do 填 wake）'}));assert.equal(guarded(sleep,'do',{id:'wake'}),undefined);
 });
 
 test('the mandatory body line immediately after location confirms no current activity rather than retaining an old one',()=>{

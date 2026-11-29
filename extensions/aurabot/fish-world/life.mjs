@@ -317,9 +317,9 @@ export class LifeEngine {
     if(!worldNames.every(n=>names.includes(n)))throw Error('后台实际可见世界工具不完整');
     this.change(l=>{l.sessionId=sessionId;bindWindow(l,sessionId);l.toolNames=names.filter(n=>n.startsWith(WORLD));if(l.round)l.round.sessionId=sessionId;});
   }
-  intent(input){
+  intent(input,{round=this.l.round,commit=true}={}){
     input={...input,tool:worldToolName(input.tool)};
-    const r=this.l.round;if(!r||r.status!=='running'||!r.observation)throw Error('先取得本轮 world_now 真实回执');
+    const r=round;if(!r||r.status!=='running'||!r.observation)throw Error('先取得本轮 world_now 真实回执');
     if(!r.identityConfirmed)throw Error('先调用 world_profile({}) 核对本鱼身份，再登记意图；也可使用 fish_life_action 自动完成前置步骤');
     let args;try{args=JSON.parse(input.arguments);}catch{throw Error('arguments 需要完整 JSON 对象');}
     if(!mutating(input.tool,args))throw Error('不是世界变更工具');
@@ -348,9 +348,9 @@ export class LifeEngine {
       if(price&&!/报酬|工资|奖励|赚|收入|扣/.test(input.evidence)&&cost<Number(price[1])*(args.count||1))throw Error('声明消费低于现场单价和数量');
     }
     if(input.tool===WORLD+'world_go'&&args.by&&args.by!=='walk'&&args.by!=='bike'&&cost<=0)throw Error('付费交通需要先取得票价并预留消费');
-    if(['go','do','say'].some(n=>input.tool===WORLD+'world_'+n))args.request_id??=r.id+':'+r.calls;
-    this.change(l=>{l.round.intent={key:fingerprint(input.tool,args),cost,category,evidence:clean(input.evidence)};});
-    return {ok:true,arguments:args,message:'意图已核对；请使用以下完整参数（含防重复 request_id）调用 '+input.tool+'：'+JSON.stringify(args)};
+    if(commit&&['go','do','say'].some(n=>input.tool===WORLD+'world_'+n))args.request_id??=r.id+':'+r.calls;
+    if(commit)this.change(l=>{l.round.intent={key:fingerprint(input.tool,args),cost,category,evidence:clean(input.evidence)};});
+    return {ok:true,arguments:args,cost,category,evidence:input.evidence,message:'意图已核对；请使用以下完整参数（含防重复 request_id）调用 '+input.tool+'：'+JSON.stringify(args)};
   }
   guard(exec,isBackground,isOwner,ownerSource){
     const name=exec.name,world=name.startsWith(WORLD),r=this.l.round,now=this.clock();
@@ -358,7 +358,16 @@ export class LifeEngine {
     if(!world)return;
     if(!isBackground&&!isOwner)return;
     if(this.closed||this.maintenanceBusy||this.bridge.fatal||!this.authorized())return '世界模块已停止或状态不可写';
-    const deferred=!isBackground&&isOwner&&mutating(name,exec.arguments)&&ownerTaskContext(this.l,exec.agent?.session?.id)?.deferred;
+    const autonomous=!isBackground&&isOwner&&ownerSource?.kind==='autonomy'&&mutating(name,exec.arguments),approval=autonomous?ownerSource.autonomy:null;
+    if(autonomous){
+      const i=this.identity();
+      if(!approval||approval.callId!==exec.callId||approval.sourceMessageId!==ownerSource.sourceMessageId||approval.turn!==ownerSource.turn||!sameSession(approval.sessionId,exec.agent?.session?.id)||approval.argsFingerprint!==fingerprint(name,exec.arguments)||approval.fishId!==this.bridge.data.fishId||approval.owner!==i.owner||approval.persona!==i.persona)return '私聊自主行动尚未完成本轮现场与本鱼身份核对';
+      if(this.cfg.stopped||!this.cfg.autonomy||this.cfg.observeOnly)return '自主行动已暂停';
+      if(!Number.isFinite(approval.cost)||approval.cost<0||approval.cost>this.cfg.singleSpend||budget(this.l,now).spend+approval.cost>this.cfg.dailySpend)return '自主消费预算不足';
+      if(approval.category==='stocks'&&!this.cfg.stocks||approval.category==='gift'&&!this.cfg.gifts)return '该自主范围尚未启用';
+      if(name===WORLD+'world_update'&&Object.keys(exec.arguments||{}).some(key=>key!=='outfit'))return '自主更新仅允许换已有衣服，不能改世界身份和外貌';
+    }
+    const deferred=!isBackground&&isOwner&&!autonomous&&mutating(name,exec.arguments)&&ownerTaskContext(this.l,exec.agent?.session?.id)?.deferred;
     if(deferred)this.ownerTurn(deferred.text,{sessionId:exec.agent.session.id,turnToken:deferred.turnKey,confirmedWorld:true});
     const taskDenied=ownerTaskGuard(this.l,this.bridge.data,exec,isBackground,now);if(taskDenied)return taskDenied;
     if(isBackground){
@@ -377,9 +386,10 @@ export class LifeEngine {
       void this.host.cancel(r.sessionId).catch(()=>{});return '后台正在收尾；请等待停止后再次执行世界行动';
     }
     if(this.lock||this.l.externalPending)return '另一个世界工具仍在执行，请等待回执';
-    this.change(l=>{if(isBackground){l.round.calls++;budget(l,now).calls++;if(mutating(name,exec.arguments)){budget(l,now).spend+=l.round.intent.cost;l.round.intent=null;}}
+    this.change(l=>{if(isBackground){l.round.calls++;budget(l,now).calls++;if(mutating(name,exec.arguments)){budget(l,now).spend+=l.round.intent.cost;l.round.intent=null;}}if(autonomous)budget(l,now).spend+=approval.cost;
       const ownerOrigin=!isBackground&&isOwner&&name===WORLD+'world_go'&&ownerSource?.kind==='owner'&&ownerSource.worldAuthorized===true&&typeof ownerSource.sourceMessageId==='string'&&ownerSource.sourceMessageId&&['events','derived'].includes(ownerSource.evidence)?{kind:'owner',sourceMessageId:ownerSource.sourceMessageId,evidence:ownerSource.evidence}:null;
-      l.journal.push({id:exec.callId,at:now,sessionId:exec.agent?.session?.id,round:isBackground?r.id:null,ownerTaskId:taskForExecution(l,exec)?.id||null,tool:name,args:clean(JSON.stringify(exec.arguments)),status:'executing',...ownerOrigin?{ownerOrigin}:{}});l.lastToolAt=now;
+      const privateSource=!isBackground&&ownerSource?.worldAuthorized===true&&['owner','autonomy'].includes(ownerSource.kind)&&ownerSource.sourceMessageId?{kind:ownerSource.kind,sourceMessageId:ownerSource.sourceMessageId,turn:ownerSource.turn,evidence:ownerSource.evidence}:null;
+      l.journal.push({id:exec.callId,at:now,sessionId:exec.agent?.session?.id,round:isBackground?r.id:null,ownerTaskId:taskForExecution(l,exec,{autonomy:ownerSource?.kind==='autonomy'})?.id||null,tool:name,args:clean(JSON.stringify(exec.arguments)),status:'executing',...ownerOrigin?{ownerOrigin}:{},...privateSource?{privateSource,fishId:this.bridge.data.fishId,...this.identity()}:{}});l.lastToolAt=now;
       if(!isBackground)l.externalPending={callId:exec.callId,sessionId:exec.agent?.session?.id};});
     this.lock={callId:exec.callId,sessionId:exec.agent?.session?.id};
   }
