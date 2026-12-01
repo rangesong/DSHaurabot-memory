@@ -14,6 +14,7 @@ import {sameSession,ownerTaskContext} from './session-identity.mjs';
 import {recoverSessionAliasFailures} from './journey-recovery.mjs';
 import {nativeOwnerPurposeSource,captureNativeOwnerPurpose,attachConfirmedOwnerPurpose} from './owner-purpose.mjs';
 import {purchaseQuote} from './tool-output.mjs';
+import {reconcileMutationResolutions} from './mutation-resolution.mjs';
 
 export const WORLD='mcp__fish-world__';
 export const worldNames=['now','history','find','profile','go','do','say','friends','update','guide'].map(n=>WORLD+'world_'+n);
@@ -90,6 +91,7 @@ export class LifeEngine {
     this.ownerPromptTokens=new WeakMap();
     this.change(l=>{
       for(const p of l.plans){p.nextAt=timestamp(p.nextAt);p.trigger=/到|抵达/.test(p.trigger)?'arrive':/结束|完成/.test(p.trigger)?'done':p.trigger;}
+      reconcileMutationResolutions(l,{fishId:this.bridge.data.fishId,now:this.clock()});
       normalizePlanTriggers(l,{now:this.clock()});reconcileOwnerTasks(l,this.bridge.data,this.clock());recoverSessionAliasFailures(l,{now:this.clock()});
       if(l.journal.some(x=>x.status==='executing'))l.recovery=true;
       if(l.round){const reservation=l.scheduler?.reservations?.find(r=>r.roundId===l.round.id);if(reservation)reservation.status='uncertain';l.round.status='uncertain';l.round.stopReason='重启后先确认旧会话停止，再只读核对现场';l.recovery=true;}
@@ -358,6 +360,10 @@ export class LifeEngine {
     if(!world)return;
     if(!isBackground&&!isOwner)return;
     if(this.closed||this.maintenanceBusy||this.bridge.fatal||!this.authorized())return '世界模块已停止或状态不可写';
+    if(name===WORLD+'world_do'){
+      const draft={...this.l,mutationResolutions:[...(this.l.mutationResolutions||[])]};
+      if(reconcileMutationResolutions(draft,{fishId:this.bridge.data.fishId,now,actionId:exec.arguments?.id}).changed)this.change(l=>{l.mutationResolutions=draft.mutationResolutions;});
+    }
     const autonomous=!isBackground&&isOwner&&ownerSource?.kind==='autonomy'&&mutating(name,exec.arguments),approval=autonomous?ownerSource.autonomy:null;
     if(autonomous){
       const i=this.identity();
@@ -369,7 +375,7 @@ export class LifeEngine {
     }
     const deferred=!isBackground&&isOwner&&!autonomous&&mutating(name,exec.arguments)&&ownerTaskContext(this.l,exec.agent?.session?.id)?.deferred;
     if(deferred)this.ownerTurn(deferred.text,{sessionId:exec.agent.session.id,turnToken:deferred.turnKey,confirmedWorld:true});
-    const taskDenied=ownerTaskGuard(this.l,this.bridge.data,exec,isBackground,now);if(taskDenied)return taskDenied;
+    const taskDenied=ownerTaskGuard(this.l,this.bridge.data,exec,isBackground,now,ownerSource);if(taskDenied)return taskDenied;
     if(isBackground){
       if(!r||!sameSession(r.sessionId,exec.agent?.session?.id)||r.status!=='running'||r.revision!==this.l.revision||this.cfg.stopped||!this.cfg.autonomy||this.cfg.observeOnly)return '本轮已停止、会话不匹配或主人改变安排';
       if(mutating(name,exec.arguments)&&(r.definitionOnly||r.planningOnly||r.availabilityOnly))return '本轮只核对空位、登记任务时间步骤或本地日程，不提交世界变更；原有未知结果和分享证据规则保持有效';
@@ -400,6 +406,7 @@ export class LifeEngine {
     const uncertain=isError&&mutating(exec.name,exec.arguments)&&/timeout|timed out|超时|abort|ECONNRESET|断线|not connected/i.test(text);
     this.change(l=>{
       let entry=l.journal.find(x=>x.id===exec.callId);if(entry){Object.assign(entry,{status:uncertain?'uncertain':isError?'failed':'confirmed',isError,result:text,finishedAt:this.clock()});attachConfirmedOwnerPurpose(l,entry,this.identity(),this.clock());entry=l.journal.find(x=>x.id===exec.callId);noteOwnerTaskResult(l,this.bridge.data,entry,this.clock());}
+      reconcileMutationResolutions(l,{fishId:this.bridge.data.fishId,now:this.clock()});
       const r=l.round;if(r&&sameSession(exec.agent?.session?.id,r.sessionId)){r.receipts.push({id:exec.callId,tool:exec.name,text,isError});if(exec.name===WORLD+'world_now'){r.observation=isError?'':text;if(isError)delete r.observationId;else r.observationId=exec.callId;r.intent=null;}
         if(exec.name===WORLD+'world_profile'&&!exec.arguments?.fish&&!isError)r.identityConfirmed=!!r.observation&&isExactFishIdentity(text,this.bridge.data.fishId);}
       if(r&&uncertain){r.status='stopping';r.stopReason='世界调用结果不确定，先停止并核对';l.recovery=true;}

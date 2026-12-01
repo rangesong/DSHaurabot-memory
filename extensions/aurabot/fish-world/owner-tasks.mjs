@@ -4,6 +4,7 @@ import {parseWorldNowActivity} from './plan-activity.mjs';
 import {sessionKey,sameSession,ownerTaskContext,setOwnerTaskContext} from './session-identity.mjs';
 import {finiteActivityFromReceipt} from './finite-activity.mjs';
 import {knownWorldRejection,purchaseReceipt} from './tool-output.mjs';
+import {resolutionAllowsNewOperation,verifiedMutationResolution} from './mutation-resolution.mjs';
 const WORLD='mcp__fish-world__world_';
 const hash=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const open=t=>t?.status==='active';
@@ -25,7 +26,7 @@ const rowArguments=row=>typeof row.args==='string'?parse(row.args):row.args;
 const unknownMutation=row=>isMutation(row.tool,rowArguments(row)||{})&&(['executing','uncertain'].includes(row.status)||row.status==='failed'&&!knownWorldRejection(row));
 export const uncertainTask=(l,task)=>task.phase==='uncertain'||(l.journal||[]).some(row=>row.ownerTaskId===task.id&&unknownMutation(row));
 /** An unresolved operation keeps its identity even when its original purpose is paused. */
-export function unknownWorldMutationGuard(l,exec){
+export function unknownWorldMutationGuard(l,exec,options={}){
  const args=exec.arguments||{};if(!isMutation(exec.name,args))return;
  const owned=row=>{
   if(row.owner!==undefined&&row.owner!==l.owner||row.persona!==undefined&&row.persona!==l.persona)return false;
@@ -46,7 +47,7 @@ export function unknownWorldMutationGuard(l,exec){
   if(exec.name===WORLD+'update')return equalTarget('outfit');
   return true;
  };
- if((l.journal||[]).some(row=>owned(row)&&unknownMutation(row)&&overlaps(row)))return '此世界动作存在未确认变更结果；切换目的或修改请求参数不能重放，只读核对原回执后再处理';
+ if((l.journal||[]).some(row=>owned(row)&&unknownMutation(row)&&(overlaps(row)||verifiedMutationResolution(l,row,options)&&(exec.callId===row.id||rowArguments(row)?.request_id&&rowArguments(row).request_id===args.request_id))&&!resolutionAllowsNewOperation(l,row,exec,options)))return '此世界动作存在未确认变更结果；切换目的或修改请求参数不能重放，只读核对原回执后再处理';
 }
 const taskOptions=text=>new Set([...String(text||'').matchAll(/^[ \t]*·[ \t]+(task-\d+)[ \t]+\S[^\r\n]*/gm)].map(match=>match[1]));
 const fresh=(at,now)=>Number.isFinite(at)&&at>0&&at<=now&&at>=now-180000;
@@ -358,9 +359,9 @@ function finishStep(task,evidence,now){
  if(next){task.phase='pending';task.nextAt=now;}else if(fulfillment.purchaseRequired&&!fulfillment.purchaseSucceeded){task.phase='needs_definition';task.nextAt=0;task.definitionAttempts=0;task.definitionNextAt=0;task.lastCheckedAt=0;task.contractIssue={code:'required-purchase-unproved',at:now,requiresActualPurchase:true};}
  else{task.status='completed';task.phase='completed';task.completedAt=now;task.nextAt=0;}purposeFulfillment(task);
 }
-export function ownerTaskGuard(l,data,exec,background,now){
+export function ownerTaskGuard(l,data,exec,background,now,source){
  // Task progress is advisory. Only an unresolved operation can deny its own replay.
- return unknownWorldMutationGuard(l,exec);
+ return unknownWorldMutationGuard(l,exec,{fishId:data?.fishId,now,source:background?{kind:'background'}:source});
 }
 export function noteOwnerTaskResult(l,data,entry,now){
  const task=(l.ownerTasks||[]).find(t=>t.id===entry.ownerTaskId&&open(t)&&sameScope(l,t));if(!task)return;

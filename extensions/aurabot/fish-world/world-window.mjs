@@ -5,6 +5,7 @@ import {dirname} from 'node:path';
 import {planOpen,dayKey} from './state.mjs';
 import {estimateTokens} from './governance.mjs';
 import {continuationEvidence} from './continuation-evidence.mjs';
+import {verifiedMutationResolution} from './mutation-resolution.mjs';
 const hash=v=>createHash('sha256').update(typeof v==='string'?v:JSON.stringify(v)).digest('hex');
 const open=s=>!['completed','expired','cancelled','observed','abandoned'].includes(s);
 export function safeBoundary(engine){const l=engine.l;return !engine.lock&&!engine.deliveryBusy&&!l.externalPending&&!l.recovery&&!l.queue.some(q=>q.status==='uncertain')&&!l.journal.some(j=>j.status==='executing')&&!l.outbox.some(o=>['sending','queued'].includes(o.state));}
@@ -89,7 +90,8 @@ export function carryForward(engine,identity,now=Date.now(),round=engine.l.round
   day:dayKey(now),ledger:l.days[dayKey(now)]||{},limits:Object.fromEntries(['workLimit','idleLimit','socialLimit','shareLimit','singleSpend','dailySpend','stocks','gifts','maxCalls'].map(k=>[k,c[k]])),
   ownerInstructions:(l.ownerInstructions||[]).slice(-4),revision:l.revision,ownerInstructionRevision:l.ownerInstructionRevision,controls:l.controls,nextIdle:l.nextIdle,
   recovery:l.recovery,externalPending:l.externalPending||null,actionPhase:round?.intent?'ready_for_action':round?.identityConfirmed?'ready_for_intent':round?.observation?'need_identity':'need_observation',
-  unconfirmed:l.journal.filter(j=>['uncertain','executing'].includes(j.status)&&unconfirmedMutation(j)).slice(-8).map(j=>({id:j.id,tool:j.tool,status:j.status,reference:{kind:'journal',id:j.id}})),
+  unconfirmed:l.journal.filter(j=>['uncertain','executing'].includes(j.status)&&unconfirmedMutation(j)&&!verifiedMutationResolution(l,j,{fishId:d.fishId,now})).slice(-8).map(j=>({id:j.id,tool:j.tool,status:j.status,reference:{kind:'journal',id:j.id}})),
+  resolvedMutationOutcomes:l.journal.flatMap(j=>{const r=verifiedMutationResolution(l,j,{fishId:d.fishId,now});return r?[{callId:j.id,kind:r.kind,originalStatus:j.status,proofSha256:r.proofSha256,noReplay:true,reference:{kind:'journal',id:j.id}}]:[];}).slice(-8),
   history:{tool:'fish_life_history',planCount:l.plans.filter(p=>planOpen(p.status)).length,eventCount:l.queue.filter(q=>open(q.status)).length,
     note:'按需分页查询本身份计划、事件、回执或旧窗口；每页不超过10条、4000字。长参数/结果保留原件，按引用继续展开。历史不能授权重做未知动作。'}};
 }

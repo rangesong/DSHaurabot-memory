@@ -9,9 +9,31 @@ export function knownWorldRejection(row){
  if(row?.status!=='failed'||row.isError===false||!/^mcp__fish-world__world_(?:go|do|say|update|friends|now|profile|history|find|guide)$/u.test(row.tool||'')||typeof row.result!=='string'||transportFailure.test(row.result))return false;
  const first=row.result.split(/\r?\n/,1)[0].trim(),code=/^(?:Error:\s*)?\[(E_RULE|E_UNKNOWN)\][ \t]*(.*)$/u.exec(first);
  if(!code)return false;if(code[1]==='E_RULE')return true;
- if(row.tool!==WORLD+'do')return false;
  let args;try{args=typeof row.args==='string'?JSON.parse(row.args):row.args;}catch{return false;}
- if(!args||typeof args!=='object'||Array.isArray(args)||typeof args.id!=='string'||!args.id)return false;
+ if(!args||typeof args!=='object'||Array.isArray(args))return false;
+ // Target rejection may carry one official current-status footer, never a
+ // second result or an action-success narrative. Original receipts stay intact.
+ const tail=row.result.trim().split(/\r?\n/).slice(1),footer=/^—— 现在 (?:[01]\d|2[0-3]):[0-5]\d · 在[^·\r\n]{1,120}(?: · 在做：[^·\r\n]{1,240})?(?: · 同时：[^·\r\n]{1,240})?$/u;
+ const success=/好的[，,。]|你(?:买了|买下了|购买|开始|走进了|走到了|来到了|回到了|醒了)|购买成功|(?:动作|操作)(?:已)?成功/u;
+ if(!tail.length||tail.length===1&&footer.test(tail[0])&&!success.test(tail[0])){
+  if(row.tool===WORLD+'say'){
+   const absent=/^要写编号：名字#编号，或者只写 #编号。没有叫「([^#」\r\n]{1,80})」的鱼$/u.exec(code[2]);
+   return !!absent&&absent[1]===args.fish;
+  }
+  if(row.tool===WORLD+'go'){
+   const absent=/^没有 id 叫「([a-z][a-z0-9_-]{0,79})」的地点。你是不是想找：(.+)$/u.exec(code[2]);
+   return !!absent&&absent[1]===args.place&&absent[2].split('、').every(option=>/^[^A-Za-z0-9\r\n。！？?!；;，,]+[ \t]+(?!unknown$)[a-z][a-z0-9_-]{0,79}$/u.test(option.trim()));
+  }
+  if(row.tool===WORLD+'do'){
+   const stall=/^这里没有 #([1-9]\d{0,17}) 的摊。摊在 world_now 的「摆摊」里$/u.exec(code[2]);
+   if(stall)return typeof args.id==='string'&&/^buy-([1-9]\d{0,17})-dish-[1-9]\d{0,17}$/u.exec(args.id)?.[1]===stall[1];
+   const meal=/^没有能吃的「([a-z][a-z0-9_-]{0,79})」。现在能吃的：(.+)$/u.exec(code[2]);
+   if(meal)return args.id==='eat-'+meal[1]&&meal[2].split('、').every(option=>/^(?:[^A-Za-z0-9\r\n。！？?!；;，,]+[ \t]+)?eat-[a-z][a-z0-9_-]{0,79}$/u.test(option.trim()));
+   const recipe=/^没有 (cook-[a-z][a-z0-9_-]{0,79}) 这道菜。会做的菜在家 world_now 的「做饭」里，id 是 cook- 加菜的 id。?$/u.exec(code[2]);
+   if(recipe)return recipe[1]===args.id;
+  }
+ }
+ if(row.tool!==WORLD+'do'||typeof args.id!=='string'||!args.id)return false;
  const absent=/^这里没有「([^」\r\n]+)」。\s*这里能做：[ \t]*(.+)$/u.exec(code[2]);
  if(!absent||absent[1]!==args.id)return false;
  // The verified protocol pairs concrete menu labels with action IDs on this same error line.
