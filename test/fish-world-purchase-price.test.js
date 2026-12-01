@@ -31,3 +31,15 @@ test('purchase quoting does not rewrite income or non-purchase action price sema
 test('configured limits remain configurable rather than reverting to the default limits',async()=>{const f=fixture();f.engine.settings=()=>({maxCalls:6,singleSpend:5000,dailySpend:5000});await f.read('now',VIEW);const r=await f.run({...buy(),arguments:'{"id":"rice","count":10}',cost:230});assert.equal(r.ok,true,r.message);assert.equal(f.engine.cfg.singleSpend,5000);assert.equal(f.engine.cfg.dailySpend,5000);});
 
 test('manual purchase evidence need not copy inventory brackets, but the program quote must still exist in current now receipts',async()=>{const f=fixture();await f.read('now',VIEW);await f.read('profile','synthetic#1');const short='葱 scallion 2 贝一把（5 份）',r=f.engine.intent({...buy(),evidence:short});assert.equal(r.ok,true);assert.equal(r.arguments.count,1);assert.equal(f.round.intent.evidence,ITEM);assert.throws(()=>f.engine.intent({...buy(),evidence:'invented scallion 2 贝'}),/真实工具回执/);const receipt=f.round.receipts.find(r=>r.tool===W+'now');receipt.text=receipt.text.replace(ITEM,short);assert.throws(()=>f.engine.intent({...buy(),evidence:short}),e=>e.code==='purchase-price-evidence-required');});
+
+test('a purchase row with the native dash separator retains its exact quote and counts bags rather than portions',()=>{
+ const line='· 大米 rice —— 20 贝一袋（10 份），东北大米（中件）',view=BASE+'\n'+SHOP+'\n'+line;
+ for(const count of [1,2]){const q=purchaseQuote(view,{id:'rice',count});assert.equal(q.status,'quoted');assert.equal(q.evidence,line);assert.equal(q.unitPrice,20);assert.equal(q.quantity,count);assert.equal(q.expectedCost,20*count);assert.equal(q.unit,'一袋');}
+ for(const body of [line+'\n'+line,line.replace('20 贝','20 贝（会员价 18 贝）'),line+'（未闭合'])assert.equal(purchaseQuote(BASE+'\n'+SHOP+'\n'+body,{id:'rice',count:1}).status,'unresolved');
+});
+
+test('the dashed purchase quote passes background sequencing and manual intent without weakening cost checks',async()=>{
+ const line='· 大米 rice —— 20 贝一袋（10 份），东北大米（中件）',view=BASE+'\n'+SHOP+'\n'+line,input={tool:W+'do',arguments:'{"id":"rice","count":1}',category:'daily',cost:20};
+ const f=fixture();await f.read('now',view);const result=await f.run(input);assert.equal(result.ok,true,result.message);assert.equal(f.intents[0].evidence,line);assert.equal(f.trace.filter(call=>call.name===W+'do').length,1);
+ const manual=fixture();await manual.read('now',view);await manual.read('profile','synthetic#1');assert.equal(manual.engine.intent({...input,evidence:line}).ok,true);assert.throws(()=>manual.engine.intent({...input,cost:19,evidence:line}),error=>error.code==='purchase-cost-understated');
+});

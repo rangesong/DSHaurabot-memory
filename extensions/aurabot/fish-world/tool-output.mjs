@@ -43,7 +43,7 @@ export function purchaseQuote(text,args={}){
  if(!candidates.length&&!malformed)return none;
  const unresolved={status:'unresolved',id:args.id};
  if(malformed||candidates.length!==1)return unresolved;
- const evidence=candidates[0],match=/^(.+?)\s+([a-z][a-z0-9_-]{0,79})\s+(\d+(?:\.\d{1,6})?)\s*贝(.*)$/u.exec(evidence);
+ const evidence=candidates[0],match=/^(.+?)\s+([a-z][a-z0-9_-]{0,79})\s+(?:——\s*)?(\d+(?:\.\d{1,6})?)\s*贝(.*)$/u.exec(evidence);
  if(!match||match[2]!==args.id||/\d+(?:\.\d+)?\s*贝/u.test(match[4]))return unresolved;
  const unit=match[4].split(/[（(]/u,1)[0].trim();
  if(unit&&(!/^(?:(?:一|每)[\p{L}]{1,4}|[/／][\p{L}]{1,4})$/u.test(unit)||/起|约|折|或|至|另|浮/u.test(unit)))return unresolved;

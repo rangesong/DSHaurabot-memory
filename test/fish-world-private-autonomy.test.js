@@ -71,3 +71,10 @@ test('the guard rechecks spending limits after preparation and autonomous receip
  const f=await fixture({singleSpend:10,dailySpend:10}),exec=f.exec('do',{id:'synthetic-rice',count:2});await f.helper.prepare(exec);const permit=f.helper.cost(exec,f.state.source);
  budget(f.engine.l,at).spend=8;assert.match(f.engine.guard(exec,false,true,{...source,autonomy:permit}),/消费预算/);assert.equal(f.engine.l.journal.filter(j=>j.tool===W+'do').length,0);
 });
+
+test('private autonomy accepts the native dashed rice quote while preserving quantity, budget and replay checks',async()=>{
+ const now='11-29 周日 15:00 · 晴 6°C\n你在：合成超市\n身体：合成精力\n在这里能买（world_do 填 id，count 是买几件）：\n· 大米 rice —— 20 贝一袋（10 份），东北大米（中件）';
+ const f=await fixture({singleSpend:40,dailySpend:40},{now}),first=await f.act('do',{id:'rice',count:2});assert.equal(first.denial,undefined);assert.equal(first.approved.cost,40);assert.equal(budget(f.engine.l,at).spend,40);
+ f.engine.result(first.exec,{isError:false,content:[{type:'text',text:'好的，你买了合成大米，花了40贝。'}]});await assert.rejects(()=>f.act('do',{id:'rice',count:2,request_id:'different'},'different-call'),/禁止.*重复/);
+ const limited=await fixture({singleSpend:19},{now});await assert.rejects(()=>limited.act('do',{id:'rice',count:1}),/消费预算/);assert.equal(limited.engine.l.journal.filter(row=>row.tool===W+'do').length,0);
+});
