@@ -17,13 +17,13 @@ function fixture(t,{existing=false,nativeSessionId='session-synthetic',biliSessi
  const block={blockId:'b1',active:true,summary,topic:'合成历史',directMessageRefs:['m00010'],directMessages:[{ref:'m00010',role:'user',preview:request.data.content[0].text},{ref:'m00030',role:'user',preview:close.data.content[0].text}]};
  const config={ownerQQ:'100',persona:{current:'synthetic'},ext:{'history-vault':{contextCompressionOrigin:'http://127.0.0.1:18789'}}};
  const api={dataDir:name=>path.join(dir,name),config:()=>config,dsh:{get:name=>name==='sessionQuery'?{readEvent:async({seq})=>({events:events.filter(e=>e.seq===seq)})}:null,on:()=>()=>{}},core:{hub:{chatOfSession:id=>id===sid?'private:100':null}}};
- let reads=0;const fetcher=async url=>{reads++;const parsed=new URL(url);assert.ok(parsed.pathname.startsWith('/__bili/sessions/'+biliSessionId+'/'));return {ok:true,status:200,json:async()=>parsed.pathname.endsWith('/detail')?{id:biliSessionId,blockDetails:[block]}:{ok:true,role:'user',truncated:false,text:(parsed.searchParams.get('ref')==='m00030'?close:request).data.content[0].text}};};
+ const controls={nativeOrigin:null,nativeStatus:200,engineReads:[]};let reads=0;const fetcher=async url=>{reads++;const parsed=new URL(url);if(parsed.pathname==='/bili/origin')return {ok:controls.nativeStatus===200,status:controls.nativeStatus,json:async()=>({origin:controls.nativeOrigin})};controls.engineReads.push(parsed.origin);assert.ok(parsed.pathname.startsWith('/__bili/sessions/'+biliSessionId+'/'));return {ok:true,status:200,json:async()=>parsed.pathname.endsWith('/detail')?{id:biliSessionId,blockDetails:[block]}:{ok:true,role:'user',truncated:false,text:(parsed.searchParams.get('ref')==='m00030'?close:request).data.content[0].text}};};
  const projection=createReminderProjection(api,{runtime,active:()=>true,persona:()=> 'aurabot:'+config.persona.current,fetcher});
  if(existing)runtime.ingest({scope,text:request.data.content[0].text.split('：').slice(1).join('：'),role:'user',source_id:'existing-owner-request',occurred_at:request.time,process:true,provenance:{kind:'host_message',speaker_id:'100',host_message_id:'old-qq-id'}});
  t.after(async()=>{await projection.dispose();runtime.close();});
  const args={sessionId:sid,requestSeq:10,requestRef:'m00010',blockId:'b1',status:'expired'};
  const ctx={sessionId:biliSessionId,session:{id:biliSessionId,state:{blocks:[{...block,effectiveMessageIds:['h_request'],directBlockIds:[]}],messageRefs:{byRef:{m00010:'h_request',m00030:'h_close'},byRaw:{h_request:'m00010',h_close:'m00030'}}},pluginSnapshot:[{id:'h_request',role:'user',text:request.data.content[0].text},{id:'h_close',role:'user',text:close.data.content[0].text}]}};
- return {dir,runtime,scope,projection,request,close,events,block,goal,config,args,ctx,api,get reads(){return reads;}};
+ return {dir,runtime,scope,projection,request,close,events,block,goal,config,args,ctx,api,controls,get reads(){return reads;}};
 }
 test('legacy preview is read-only and apply expires the original once-window without fabricating completion or changing source events',async t=>{
  const f=fixture(t),before=JSON.stringify(f.events),stats=f.runtime.store.stats(),preview=await f.projection.preview(f.args);
@@ -110,4 +110,12 @@ test('two pending identical owner messages cannot lend an ingress receipt to a n
  for(const id of ['same-one','same-two']){const at=f.runtime.clock()-1000,receipt=f.runtime.ingest({scope:f.scope,text,role:'user',source_id:id,occurred_at:at,process:true,provenance:{kind:'host_message',speaker_id:'100',host_message_id:id}});f.projection.recordIngress({receipt,msg:{kind:'private',chatId:'private:100',userId:'100',messageId:id,text,raw:{time:at/1000}}});}
  f.projection.bindPrompt([{type:'text',text:wire}],{sessionId:s.id,chat:{kind:'private',chatId:'private:100'}});f.projection.observeNative(s,{type:'user/message',seq:100,time:f.runtime.clock()+500,data:{id:'ambiguous-native',role:'user',source:{kind:'aurabot',speaker:{role:'owner',chat:'private'}},content:[{type:'text',text:wire}]}});
  assert.deepEqual(f.runtime.store.meta('host-reminder-native-bindings/v1',{}),{});
+});
+
+test('official native origin wins a changed port and an unavailable native lane never falls back to stale configuration',async t=>{
+ const f=fixture(t),prior=f.api.dsh.get;f.api.dsh.get=name=>name==='webServer'?{port:61299}:prior(name);f.controls.nativeOrigin='http://127.0.0.1:18790';
+ const preview=await f.projection.preview(f.args);assert.equal(preview.plan.engineOrigin,'http://127.0.0.1:18790');assert.ok(f.controls.engineReads.every(value=>value==='http://127.0.0.1:18790'));assert.equal(f.config.ext['history-vault'].contextCompressionOrigin,'http://127.0.0.1:18789');
+ f.controls.nativeOrigin='http://127.0.0.1:18791';await assert.rejects(()=>f.projection.apply({...f.args,expectedRevision:preview.expectedRevision}),/预览已变化/);
+ f.controls.nativeStatus=503;const count=f.controls.engineReads.length;await assert.rejects(()=>f.projection.preview(f.args),/原生压缩引擎来源暂不可用/);assert.equal(f.controls.engineReads.length,count);
+ f.controls.nativeStatus=200;f.controls.nativeOrigin='https://example.invalid';await assert.rejects(()=>f.projection.preview(f.args),/本机压缩引擎origin/);assert.equal(f.controls.engineReads.length,count);
 });

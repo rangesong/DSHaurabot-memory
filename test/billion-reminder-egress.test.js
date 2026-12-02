@@ -25,7 +25,7 @@ test('owning egress removes only the closed source objective while the original 
 });
 test('wrong session source coverage summary hash occurrence window or duplicate render never changes the payload',()=>{
  for(const alter of [f=>f.ctx.sessionId='other',f=>f.rule.block.summarySha256='changed',f=>f.ctx.session.state.blocks[0].effectiveMessageIds=[],f=>f.rule.origin.wireSha256='changed',f=>f.rule.validUntil=Date.now()+100000,f=>{const p=JSON.parse(f.body);p.messages.push({...p.messages[0]});f.body=JSON.stringify(p);}]){
-  const f=fixture();alter(f);assert.equal(projectReminderWire(f.body,'openai',f.ctx,f.policy,sha,header).body,f.body);
+  const f=fixture();alter(f);const unsigned={...f.rule};delete unsigned.entrySha256;f.rule.entrySha256=sha(JSON.stringify(unsigned));assert.equal(projectReminderWire(f.body,'openai',f.ctx,f.policy,sha,header).body,f.body);
  }
 });
 test('discussion and a new owner request remain untouched and unverified completion cannot be projected',()=>{
@@ -43,6 +43,7 @@ test('a descendant that covers a fresh owner request holds a merged objective in
  f.ctx.session.state.blocks.push(child);f.ctx.session.pluginSnapshot.push({id:'h_new',role:'user',text:'【私聊】[20:00] 合成主人(100)：今晚再提醒我带合成物品'});
  f.body=JSON.stringify({messages:[{role:'system',content:header+' — '+child.topic+'\n'+child.summary}]});
  const out=projectReminderWire(f.body,'openai',f.ctx,f.policy,sha,header);assert.equal(out.body,f.body);assert.deepEqual(out.applications,[]);
+ const summaryBody=JSON.stringify({system:'summarizer instruction',messages:[{role:'user',content:child.summary}]});assert.equal(projectReminderWire(summaryBody,'anthropic',{...f.ctx,phase:'summary'},f.policy,sha,header).body,summaryBody);
 });
 
 test('malformed payloads missing source readers opaque content and unexpected shapes retain the exact original body',()=>{
@@ -74,12 +75,13 @@ test('the exact installed owning functions project both final model and summariz
   const output=await context.shedEgressIfOverBudget(f.body,'openai',f.ctx);assert.ok(!JSON.parse(output.body).messages[0].content.includes(f.goal));
   const built=context.buildSummaryRequestBody({model:'synthetic'},null,{foldedBefore:0,foldedSummary:f.summary},[{role:'user',content:[{type:'text',text:'新请求保持不变'}]}],1);
   assert.ok(built.messages[0].content.includes('# Previously folded history'));assert.ok(built.messages[0].content.includes(f.goal));
+  assert.equal(await context.thinkstarReminderBody(JSON.stringify(built),'anthropic',f.ctx),JSON.stringify(built),'ordinary user discussion is preserved without the trusted summary phase');
   await context.requestSummaryBody({session:f.ctx.session,protocol:'anthropic',url:'http://synthetic.invalid',log(){}},JSON.stringify(built),false);
-  assert.ok(fetched);assert.ok(!JSON.parse(fetched).messages[0].content.includes(f.goal));assert.match(JSON.parse(fetched).messages[0].content,/已过期/);
+  assert.ok(fetched);assert.ok(!JSON.parse(fetched).messages[0].content.includes(f.goal));assert.match(JSON.parse(fetched).messages[0].content,/已过期/);assert.match(JSON.parse(fetched).messages[0].content,/新请求保持不变/);
   fetched=null;stopAfterCapture=true;await context.executeThreadsReforge({sessionId:f.ctx.sessionId,entries:[{role:'system',content:[{type:'text',text:f.summary}]}],meta:{shape:{},foldedBefore:0,foldedSummary:''},windowTokens:1000},f.ctx.session,{headers:{}},'http://synthetic.invalid',null,{},undefined,()=>{});
   assert.ok(fetched);assert.ok(!JSON.parse(fetched).messages[0].content.includes(f.goal));
   assert.equal(f.ctx.session.state.blocks[0].summary,f.summary);assert.ok(patched.source.includes('X-Thinkstar-Reminder-Projection'));
-  assert.equal(sourceReads,3);if(file.includes('/agent/'))assert.ok(patched.source.includes('X-Thinkstar-Reminder-Native'));
+  assert.equal(sourceReads,4);if(file.includes('/agent/'))assert.ok(patched.source.includes('X-Thinkstar-Reminder-Native'));
   readerFailure=true;assert.equal(await context.thinkstarReminderBody(f.body,'openai',f.ctx),f.body);readerFailure=false;
   policyFailure=true;assert.equal(await context.thinkstarReminderBody(f.body,'openai',f.ctx),f.body);policyFailure=false;
   assert.equal(await context.thinkstarReminderBody(f.body,'openai',undefined),f.body);
@@ -87,5 +89,5 @@ test('the exact installed owning functions project both final model and summariz
   // Even a failing logger cannot convert a projection problem into a new request gate.
   assert.equal(await context.thinkstarReminderBody(f.body,'openai',{get sessionId(){throw Error('SYNTHETIC_OPAQUE_CONTEXT');},log(){throw Error('SYNTHETIC_LOGGER_FAILURE');}}),f.body);
  }
- t.diagnostic(JSON.stringify({actualOwningFunctions:true,bundles:2,modelCalls:0,networkCalls:0,sourceRecordsModified:false}));
+ t.diagnostic(JSON.stringify({actualOwningFunctions:true,actualSummaryBuilder:true,foldedSummaryAndTranscript:true,bundles:2,modelCalls:0,networkCalls:0,sourceRecordsModified:false}));
 });

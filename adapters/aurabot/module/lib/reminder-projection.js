@@ -53,13 +53,21 @@ export function createReminderProjection(api,{runtime,active,persona,onError=()=
  }
  const hasAlternative=(source,anchors,requests)=>requests.some(other=>other.id!==source.id&&words(other.text).some(term=>anchors.includes(term)));
  const revision=()=>sha(currentIntents().map(item=>[item.id,item.revision]));
- const origin=()=>{const raw=api.config().ext?.['history-vault']?.contextCompressionOrigin;const url=new URL(raw);if(url.protocol!=='http:'||!['127.0.0.1','localhost','[::1]'].includes(url.hostname)||url.username||url.password||url.pathname!=='/'||url.search||url.hash)fail('需要已配置的本机压缩引擎origin');return url.origin;};
- const get=async path=>{const response=await fetcher(origin()+path,{signal:AbortSignal.timeout(5000)});if(!response.ok)fail('压缩引擎只读接口不可用：'+response.status);return response.json();};
+ const loopbackOrigin=raw=>{let url;try{url=new URL(raw);}catch{fail('需要有效的本机压缩引擎origin');}if(url.protocol!=='http:'||!['127.0.0.1','localhost','[::1]'].includes(url.hostname)||url.username||url.password||url.pathname!=='/'||url.search||url.hash)fail('需要有效的本机压缩引擎origin');return url.origin;};
+ async function origin(){
+  const port=Number(service('webServer')?.port);
+  if(Number.isSafeInteger(port)&&port>0&&port<65536){
+   const hostOrigin='http://127.0.0.1:'+port,response=await fetcher(hostOrigin+'/bili/origin',{signal:AbortSignal.timeout(5000)});
+   if(response.status!==404){if(!response.ok)fail('原生压缩引擎来源暂不可用：'+response.status);const current=await response.json();if(current.relay===true&&current.origin==null)return hostOrigin;return loopbackOrigin(current.origin);}
+  }
+  return loopbackOrigin(api.config().ext?.['history-vault']?.contextCompressionOrigin);
+ }
+ const get=async(path,engineOrigin)=>{const response=await fetcher((engineOrigin??await origin())+path,{signal:AbortSignal.timeout(5000)});if(!response.ok)fail('压缩引擎只读接口不可用：'+response.status);return response.json();};
  const messagePath=(sessionId,ref)=>'/__bili/sessions/'+encodeURIComponent(sessionId)+'/message?ref='+encodeURIComponent(ref);
- async function findWireRef(detail,wireText,sessionId,explicitRef=null){
+ async function findWireRef(detail,wireText,sessionId,explicitRef=null,engineOrigin){
   const candidates=explicitRef?[explicitRef]:[...new Set((detail.blockDetails??[]).flatMap(block=>block.directMessages??[]).filter(message=>message.role==='user'&&typeof message.preview==='string'&&message.preview.length>0&&wireText.startsWith(message.preview.replace(/…$/,''))).map(message=>message.ref))];
   if(candidates.length>16)return null;let found=null;
-  for(const ref of candidates){if(!/^m\d{1,12}$/.test(ref))continue;const wire=await get(messagePath(sessionId,ref));if(wire.ok&&!wire.truncated&&wire.role==='user'&&wire.text===wireText){if(found)return null;found=ref;}}
+  for(const ref of candidates){if(!/^m\d{1,12}$/.test(ref))continue;const wire=await get(messagePath(sessionId,ref),engineOrigin);if(wire.ok&&!wire.truncated&&wire.role==='user'&&wire.text===wireText){if(found)return null;found=ref;}}
   return found;
  }
  async function readEvent(sessionId,seq){
@@ -109,16 +117,16 @@ export function createReminderProjection(api,{runtime,active,persona,onError=()=
   let closure=null;if(status==='expired'){if(temporal.scope!=='once'||!Number.isSafeInteger(temporal.valid_until)||temporal.valid_until>runtime.clock())fail('没有可验证的原单次时限，不能过期长期或未知事项');}
   else closure=await readEvent(args.sessionId,args.closureSeq);
   const ref=String(args.requestRef??'');if(!/^m\d+$/.test(ref))fail('需要明确的压缩引擎原请求ref');
-  const [wire,detail]=await Promise.all([get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/message?ref='+ref),get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/detail')]);
+  const engineOrigin=await origin(),[wire,detail]=await Promise.all([get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/message?ref='+ref,engineOrigin),get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/detail',engineOrigin)]);
   if(detail.id&&detail.id!==sessionId)fail('压缩引擎会话身份不一致');
   if(!wire.ok||wire.role!=='user'||wire.truncated||wire.text!==request.wireText)fail('引擎ref与受验原始主人消息不一致');
-  const closureRef=closure?await findWireRef(detail,closure.wireText,sessionId,args.closureRef):null;if(args.closureRef&&!closureRef)fail('引擎关闭ref与受验后续主人消息不一致');
+  const closureRef=closure?await findWireRef(detail,closure.wireText,sessionId,args.closureRef,engineOrigin):null;if(args.closureRef&&!closureRef)fail('引擎关闭ref与受验后续主人消息不一致');
   const block=detail.blockDetails?.find(item=>item.blockId===args.blockId&&item.active);if(!block||typeof block.summary!=='string'||!block.summary.includes(request.text))fail('摘要缺少同一原请求的逐字依据');
   const objectives=objectiveLines(block.summary),anchors=words(request.text),matches=objectives.filter(line=>anchors.every(term=>line.includes(term)));
   const goalLine=args.goalLine??(matches.length===1?matches[0]:null);if(!anchors.length||!goalLine||!matches.includes(goalLine)||block.summary.split('\n').filter(line=>line===goalLine).length!==1)fail('当前目标不能唯一绑定原请求');
   if(liveRequests().some(source=>source.id!==found?.source.id&&!(source.text===request.text&&Math.abs(source.occurred_at-request.occurredAt)<180000)&&words(source.text).some(term=>anchors.includes(term))))fail('同一对象还有现行事项，不能从旧摘要推断目标归属');
   if(identity!==JSON.stringify([owner(),persona()])||stateRevision!==revision())fail('身份或事项状态在读取期间已变化');
-  const plan={sessionId,personaId:persona(),ownerId:owner(),requestSeq:args.requestSeq,requestRef:ref,status,request,closure,closureRef,existingSourceId:found?.source.id??null,existingInstanceId:found?.intent.id??null,existingBinding:found?.binding??null,block:{id:block.blockId,summarySha256:sha(block.summary)},goalLine,scope:scope(),stateRevision,validUntil:temporal.valid_until};
+  const plan={sessionId,engineOrigin,personaId:persona(),ownerId:owner(),requestSeq:args.requestSeq,requestRef:ref,status,request,closure,closureRef,existingSourceId:found?.source.id??null,existingInstanceId:found?.intent.id??null,existingBinding:found?.binding??null,block:{id:block.blockId,summarySha256:sha(block.summary)},goalLine,scope:scope(),stateRevision,validUntil:temporal.valid_until};
   if(closure){
    const temporary=new V5Runtime({file:':memory:',clock:()=>runtime.clock()});try{const s=temporary.addScope({persona_id:persona(),scope:'private:'+owner()}).id;temporary.ingest({scope:s,...nativeSource(request,args.sessionId),process:true});const result=temporary.ingest({scope:s,...nativeSource(closure,args.sessionId),process:true});const candidates=temporary.intentClosureCandidates({scope:s,source_id:result.source_id,status});if(candidates.length!==1)fail('后续原话不能独立证明该日期的实例已完成或取消');}finally{temporary.close();}
   }
@@ -172,12 +180,12 @@ export function createReminderProjection(api,{runtime,active,persona,onError=()=
   if(!eligible.length){publish();lastFingerprint=fingerprint;return;}
   if(busy)return busy;
   busy=(async()=>{
-   const detail=await get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/detail');if(stopped||!active())return;if(identity!==JSON.stringify([owner(),persona()])){publish();return;}pendingRefs=false;const requests=liveRequests();
+   const engineOrigin=await origin(),detail=await get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/detail',engineOrigin);if(stopped||!active())return;if(identity!==JSON.stringify([owner(),persona()])){publish();return;}pendingRefs=false;const requests=liveRequests();
    for(const item of eligible){
     const source=originSource(runtime,item),binding=map[source.id];if(binding.sessionId!==sessionId)continue;
     const anchors=words(source.text);if(hasAlternative(source,anchors,requests))continue;
-    const requestRef=await findWireRef(detail,binding.wireText,sessionId);if(!requestRef){pendingRefs=true;continue;}
-    const close=map[item.attributes.closure?.source_id],closureRef=close?await findWireRef(detail,close.wireText,sessionId):null;if(close&&!closureRef)pendingRefs=true;
+    const requestRef=await findWireRef(detail,binding.wireText,sessionId,null,engineOrigin);if(!requestRef){pendingRefs=true;continue;}
+    const close=map[item.attributes.closure?.source_id],closureRef=close?await findWireRef(detail,close.wireText,sessionId,null,engineOrigin):null;if(close&&!closureRef)pendingRefs=true;
     for(const block of (detail.blockDetails??[]).filter(block=>block.active&&typeof block.summary==='string'&&block.summary.includes(source.text))){const goals=objectiveLines(block.summary).filter(line=>anchors.length&&anchors.every(term=>line.includes(term)));if(goals.length!==1)continue;const template={sessionId,personaId:persona(),ownerId:owner(),instanceId:item.id,originSourceId:source.id,requestRef,...(closureRef?{closureRef}:{}),block:{id:block.blockId,summarySha256:sha(block.summary)},goalLine:goals[0]};templates=templates.filter(row=>!(row.instanceId===item.id&&row.block.id===block.blockId));templates.push(template);}
    }
    if(stopped||!active())return;if(identity!==JSON.stringify([owner(),persona()])){publish();return;}templates=templates.slice(-128);runtime.store.setMeta(META,templates);publish();lastFingerprint=fingerprint;lastRefreshAt=runtime.clock();
