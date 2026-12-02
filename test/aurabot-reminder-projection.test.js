@@ -119,3 +119,11 @@ test('official native origin wins a changed port and an unavailable native lane 
  f.controls.nativeStatus=503;const count=f.controls.engineReads.length;await assert.rejects(()=>f.projection.preview(f.args),/原生压缩引擎来源暂不可用/);assert.equal(f.controls.engineReads.length,count);
  f.controls.nativeStatus=200;f.controls.nativeOrigin='https://example.invalid';await assert.rejects(()=>f.projection.preview(f.args),/本机压缩引擎origin/);assert.equal(f.controls.engineReads.length,count);
 });
+
+test('formal preview and apply re-read with a maintenance budget while automatic refresh keeps five seconds',async t=>{
+ const budgets=[];t.mock.method(AbortSignal,'timeout',ms=>{budgets.push(ms);return new AbortController().signal;});
+ const f=fixture(t),prior=f.api.dsh.get;f.api.dsh.get=name=>name==='webServer'?{port:61299}:prior(name);f.controls.nativeOrigin='http://127.0.0.1:18790';
+ const args={...f.args,status:'completed',closureSeq:30},preview=await f.projection.preview(args);assert.ok(budgets.length>=4);assert.ok(budgets.every(ms=>ms===30000));
+ budgets.length=0;await f.projection.apply({...args,expectedRevision:preview.expectedRevision});assert.ok(budgets.length>=4);assert.ok(budgets.every(ms=>ms===30000),'apply must independently re-read origin/detail/refs with its maintenance budget');
+ budgets.length=0;await f.projection.refresh(f.ctx.session);assert.ok(budgets.length>=4);assert.ok(budgets.every(ms=>ms===5000),'normal background refresh must not inherit the maintenance timeout');
+});

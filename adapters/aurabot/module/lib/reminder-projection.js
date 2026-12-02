@@ -54,20 +54,20 @@ export function createReminderProjection(api,{runtime,active,persona,onError=()=
  const hasAlternative=(source,anchors,requests)=>requests.some(other=>other.id!==source.id&&words(other.text).some(term=>anchors.includes(term)));
  const revision=()=>sha(currentIntents().map(item=>[item.id,item.revision]));
  const loopbackOrigin=raw=>{let url;try{url=new URL(raw);}catch{fail('需要有效的本机压缩引擎origin');}if(url.protocol!=='http:'||!['127.0.0.1','localhost','[::1]'].includes(url.hostname)||url.username||url.password||url.pathname!=='/'||url.search||url.hash)fail('需要有效的本机压缩引擎origin');return url.origin;};
- async function origin(){
+ async function origin(timeoutMs=5000){
   const port=Number(service('webServer')?.port);
   if(Number.isSafeInteger(port)&&port>0&&port<65536){
-   const hostOrigin='http://127.0.0.1:'+port,response=await fetcher(hostOrigin+'/bili/origin',{signal:AbortSignal.timeout(5000)});
+   const hostOrigin='http://127.0.0.1:'+port,response=await fetcher(hostOrigin+'/bili/origin',{signal:AbortSignal.timeout(timeoutMs)});
    if(response.status!==404){if(!response.ok)fail('原生压缩引擎来源暂不可用：'+response.status);const current=await response.json();if(current.relay===true&&current.origin==null)return hostOrigin;return loopbackOrigin(current.origin);}
   }
   return loopbackOrigin(api.config().ext?.['history-vault']?.contextCompressionOrigin);
  }
- const get=async(path,engineOrigin)=>{const response=await fetcher((engineOrigin??await origin())+path,{signal:AbortSignal.timeout(5000)});if(!response.ok)fail('压缩引擎只读接口不可用：'+response.status);return response.json();};
+ const get=async(path,engineOrigin,timeoutMs=5000)=>{const response=await fetcher((engineOrigin??await origin(timeoutMs))+path,{signal:AbortSignal.timeout(timeoutMs)});if(!response.ok)fail('压缩引擎只读接口不可用：'+response.status);return response.json();};
  const messagePath=(sessionId,ref)=>'/__bili/sessions/'+encodeURIComponent(sessionId)+'/message?ref='+encodeURIComponent(ref);
- async function findWireRef(detail,wireText,sessionId,explicitRef=null,engineOrigin){
+ async function findWireRef(detail,wireText,sessionId,explicitRef=null,engineOrigin,timeoutMs=5000){
   const candidates=explicitRef?[explicitRef]:[...new Set((detail.blockDetails??[]).flatMap(block=>block.directMessages??[]).filter(message=>message.role==='user'&&typeof message.preview==='string'&&message.preview.length>0&&wireText.startsWith(message.preview.replace(/…$/,''))).map(message=>message.ref))];
   if(candidates.length>16)return null;let found=null;
-  for(const ref of candidates){if(!/^m\d{1,12}$/.test(ref))continue;const wire=await get(messagePath(sessionId,ref),engineOrigin);if(wire.ok&&!wire.truncated&&wire.role==='user'&&wire.text===wireText){if(found)return null;found=ref;}}
+  for(const ref of candidates){if(!/^m\d{1,12}$/.test(ref))continue;const wire=await get(messagePath(sessionId,ref),engineOrigin,timeoutMs);if(wire.ok&&!wire.truncated&&wire.role==='user'&&wire.text===wireText){if(found)return null;found=ref;}}
   return found;
  }
  async function readEvent(sessionId,seq){
@@ -117,10 +117,12 @@ export function createReminderProjection(api,{runtime,active,persona,onError=()=
   let closure=null;if(status==='expired'){if(temporal.scope!=='once'||!Number.isSafeInteger(temporal.valid_until)||temporal.valid_until>runtime.clock())fail('没有可验证的原单次时限，不能过期长期或未知事项');}
   else closure=await readEvent(args.sessionId,args.closureSeq);
   const ref=String(args.requestRef??'');if(!/^m\d+$/.test(ref))fail('需要明确的压缩引擎原请求ref');
-  const engineOrigin=await origin(),[wire,detail]=await Promise.all([get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/message?ref='+ref,engineOrigin),get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/detail',engineOrigin)]);
+  // Explicit panel maintenance may read a large archived detail document.
+  // Background refresh keeps the default five-second budget below.
+  const maintenanceMs=30000,engineOrigin=await origin(maintenanceMs),[wire,detail]=await Promise.all([get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/message?ref='+ref,engineOrigin,maintenanceMs),get('/__bili/sessions/'+encodeURIComponent(sessionId)+'/detail',engineOrigin,maintenanceMs)]);
   if(detail.id&&detail.id!==sessionId)fail('压缩引擎会话身份不一致');
   if(!wire.ok||wire.role!=='user'||wire.truncated||wire.text!==request.wireText)fail('引擎ref与受验原始主人消息不一致');
-  const closureRef=closure?await findWireRef(detail,closure.wireText,sessionId,args.closureRef,engineOrigin):null;if(args.closureRef&&!closureRef)fail('引擎关闭ref与受验后续主人消息不一致');
+  const closureRef=closure?await findWireRef(detail,closure.wireText,sessionId,args.closureRef,engineOrigin,maintenanceMs):null;if(args.closureRef&&!closureRef)fail('引擎关闭ref与受验后续主人消息不一致');
   const block=detail.blockDetails?.find(item=>item.blockId===args.blockId&&item.active);if(!block||typeof block.summary!=='string'||!block.summary.includes(request.text))fail('摘要缺少同一原请求的逐字依据');
   const objectives=objectiveLines(block.summary),anchors=words(request.text),matches=objectives.filter(line=>anchors.every(term=>line.includes(term)));
   const goalLine=args.goalLine??(matches.length===1?matches[0]:null);if(!anchors.length||!goalLine||!matches.includes(goalLine)||block.summary.split('\n').filter(line=>line===goalLine).length!==1)fail('当前目标不能唯一绑定原请求');
