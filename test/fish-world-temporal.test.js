@@ -7,6 +7,7 @@ import {normalizePlanTriggers,inspectPlanTrigger} from '../extensions/aurabot/fi
 import {chatWorldContext} from '../extensions/aurabot/fish-world/chat-context.mjs';
 import {installMaintenance} from '../extensions/aurabot/fish-world/maintenance.mjs';
 import {carryForward} from '../extensions/aurabot/fish-world/world-window.mjs';
+import {LifeEngine} from '../extensions/aurabot/fish-world/life.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 const temporal=await import('../extensions/aurabot/fish-world/temporal.mjs').catch(error=>{if(error.code==='ERR_MODULE_NOT_FOUND')return {};throw error;});
@@ -115,3 +116,66 @@ test('a theme word, a different source instance, foreign prompt, failed finish o
  const f=legacyDerived(),proposal=temporal.previewTemporalRepair(f.l,{now:LATER,derivedPlans:[f.link],sourceEvents:f.sourceEvents}),before=structuredClone(f.l);f.events[2].data.message.content[0].text='{"ok":false}';assert.throws(()=>temporal.applyTemporalRepair(f.l,proposal,{sourceEvents:f.sourceEvents}),/回执/);assert.deepEqual(f.l,before);
  const unrelated=legacyDerived(),packet=JSON.parse(unrelated.events[0].data.content[0].text.slice('完整交接快照（当前任务）：'.length));packet.currentRound.events=['independent-work'];unrelated.events[0].data.content[0].text='完整交接快照（当前任务）：'+JSON.stringify(packet);assert.throws(()=>temporal.previewTemporalRepair(unrelated.l,{now:LATER,derivedPlans:[unrelated.link],sourceEvents:unrelated.sourceEvents}),/selected|直接|原goal|关联/);
 });
+
+function pollutedStage(){
+ const f=fixture(),t=f.turn(),id='independent-work',clean={goal:'合成班次后核对能否继续打工',reason:'真实工作目的',nextStep:'看当前工钱与身体决定下一班',trigger:'当前真实现场'},now=LATER+10000;
+ f.l.plans=[{id,revision:8,originalGoal:clean.goal,goal:'合成工作后去钓鱼大赛',reason:'旧赛事附加要求',nextStep:'到家后去钓鱼大赛',trigger:'到家',status:'active',nextAt:LATER+99999,steps:[{tool:'world_do',arguments:{id:'work'}}],receipts:['real-work'],progress:'已有真实工作进展',updatedAt:LATER+7000}];
+ const patch1={nextStep:'休息后去钓鱼大赛',status:'pending'},patch2={goal:f.l.plans[0].goal,reason:f.l.plans[0].reason,nextStep:f.l.plans[0].nextStep,trigger:'到家',status:'active'},sourceEvents=new Map(),updates=[];
+ f.l.planHistory=[];f.l.costs.rounds=[];f.l.contextWindow={windows:[]};f.l.journal=[{id:'unknown-real',tool:'mcp__fish-world__world_do',args:'{"id":"other"}',status:'uncertain',result:'timeout'}];
+ for(const [i,patch,fromRevision,toRevision,before]of [[0,patch1,4,5,{...clean,revision:4}],[1,patch2,7,8,{...clean,nextStep:patch1.nextStep,revision:7}]]){
+  const roundId='pollution-round-'+i,sessionId='owned-pollution-'+i,start=LATER+i*4000,key='pollution-key-'+i;
+  f.l.planHistory.push({op:'update',id,roundId,fromRevision,toRevision,at:start+3000,before,patch});f.l.costs.rounds.push({roundId,sessionId,windowId:key,planId:id,at:start});f.l.contextWindow.windows.push({key,sessionId,at:start});f.l.journal.push({type:'round',id:roundId,status:'completed',at:start+3000});
+  const events=[{type:'user/message',seq:10,time:start+1000,data:{source:{kind:'aurabot'},content:[{type:'text',text:'完整交接快照（当前任务）：'+JSON.stringify({schema:2,identity:who,currentRound:{id:roundId,events:[id]},ownerTasks:[structuredClone(t)]})}]}},{type:'tool/call',seq:20,time:start+2000,data:{name:'fish_life_finish',callId:'polluting-finish-'+i,arguments:JSON.stringify({planChanges:[{op:'update',id,expectedRevision:fromRevision,patch}]})}},{type:'tool/result',seq:21,time:start+2200,data:{message:{toolCallId:'polluting-finish-'+i,isError:false,content:[{type:'text',text:JSON.stringify({ok:true,preparedPlans:[{op:'update',id,revision:fromRevision}]})}]}}}];sourceEvents.set(sessionId,events);updates.push({roundId,sessionId,promptSeq:10,finishSeq:20,fromRevision,toRevision});
+ }
+ return {...f,id,t,clean,now,sourceEvents,input:{planId:id,expectedRevision:8,sourceTaskId:t.id,sourceAnchor:'钓鱼大赛',updates}};
+}
+
+test('a stage correction derives only four pure-work narrative fields from proved pre-pollution history and preserves execution state',()=>{
+ const f=pollutedStage(),before=structuredClone(f.l),proposal=temporal.previewStageCorrection(f.l,f.input,{now:f.now,sourceEvents:f.sourceEvents});assert.deepEqual(f.l,before);assert.deepEqual(proposal.patch,f.clean);
+ const result=temporal.applyStageCorrection(f.l,proposal,{now:f.now,sourceEvents:f.sourceEvents});assert.equal(result.changed,1);const p=f.l.plans[0];for(const field of Object.keys(f.clean))assert.equal(p[field],f.clean[field]);
+ for(const key of ['status','nextAt','steps','receipts','progress','originalGoal'])assert.deepEqual(p[key],before.plans[0][key]);for(const key of ['journal','queue','outbox','days','controls','ownerTasks'])assert.deepEqual(f.l[key],before[key]);assert.deepEqual(f.l.planHistory.slice(0,2),before.planHistory);assert.equal(p.revision,9);assert.equal(temporal.applyStageCorrection(f.l,proposal,{now:f.now,sourceEvents:f.sourceEvents}).repeated,true);
+});
+
+test('stage correction rejects freeform patches, stale current revisions, a changed source and an unrelated old task in a snapshot',()=>{
+ for(const change of [f=>f.input.patch={goal:'任意目标'},f=>f.input.expectedRevision=7,f=>f.l.planHistory[0].before.nextStep='本来就是钓鱼大赛',f=>f.sourceEvents.get('owned-pollution-1')[2].data.message.content[0].text='{"ok":false}']){const f=pollutedStage();change(f);assert.throws(()=>temporal.previewStageCorrection(f.l,f.input,{now:f.now,sourceEvents:f.sourceEvents}));}
+ const f=pollutedStage(),proposal=temporal.previewStageCorrection(f.l,f.input,{now:f.now,sourceEvents:f.sourceEvents});f.l.plans[0].nextStep='主人较新的安排';const before=structuredClone(f.l);assert.throws(()=>temporal.applyStageCorrection(f.l,proposal,{now:f.now,sourceEvents:f.sourceEvents}),/变化|conflict/);assert.deepEqual(f.l,before);
+});
+
+test('stage proof accepts the existing reload trigger normalization but rejects an unrelated current trigger',()=>{
+ const f=pollutedStage();f.l.plans[0].trigger='arrive';const proposal=temporal.previewStageCorrection(f.l,f.input,{now:f.now,sourceEvents:f.sourceEvents});assert.equal(proposal.patch.trigger,f.clean.trigger);
+ const changed=pollutedStage();changed.l.plans[0].trigger='主人较新的时点';assert.throws(()=>temporal.previewStageCorrection(changed.l,changed.input,{now:changed.now,sourceEvents:changed.sourceEvents}),/已变化/);
+});
+
+test('formal stage maintenance re-reads both owned sessions and commits only the derived narrative correction with a private receipt',async()=>{
+ const f=pollutedStage(),before=structuredClone(f.l),root=fs.mkdtempSync(path.join(process.env.THINKSTAR_TEST_TMP,'stage-api-')),file=path.join(root,'runtime.json'),routes=new Map();let reads=0;
+ fs.writeFileSync(file,JSON.stringify(f.data,null,2)+'\n');const engine={l:f.l,bridge:{data:f.data,file,fatal:''},closed:false,clock:()=>f.now,cfg:{autonomy:true},change(fn){const result=fn(f.l);fs.writeFileSync(file,JSON.stringify(f.data,null,2)+'\n');return result;}};
+ const api={dataDir:(...parts)=>path.join(root,...parts),route:(name,fn)=>routes.set(name,fn),core:{http:{body:async req=>req.body}},dsh:{get:name=>name==='sessionQuery'?{readSession:async id=>{reads++;return {events:structuredClone(f.sourceEvents.get(id))};}}:null}};installMaintenance(api,()=>engine,()=>true);
+ const route=routes.get('/stage-correction'),preview=await route({method:'POST',body:{mode:'preview',input:f.input}});assert.equal(reads,2);assert.deepEqual(f.l,before);
+ const body={mode:'apply',proposal:preview.proposal,expectedHash:preview.proposalSha256},result=await route({method:'POST',body});assert.equal(reads,4);assert.equal(result.revision,9);assert.equal(result.completionClaimed,false);assert.equal(f.l.plans[0].status,'active');assert.equal(f.l.plans[0].nextAt,before.plans[0].nextAt);assert.equal((await route({method:'POST',body})).repeated,true);
+ const receipt=JSON.parse(fs.readFileSync(result.receiptPath));assert.equal(receipt.status,'applied');assert.ok(fs.existsSync(receipt.backupPath));assert.equal(receipt.completionClaimed,false);assert.deepEqual(f.l.controls,before.controls);assert.deepEqual(f.l.journal,before.journal);assert.equal(engine.maintenanceBusy,false);
+});
+
+function pendingSessionMaintenance(f){
+ const root=fs.mkdtempSync(path.join(process.env.THINKSTAR_TEST_TMP,'source-wait-')),file=path.join(root,'runtime.json'),routes=new Map();let waiting;
+ fs.writeFileSync(file,JSON.stringify(f.data,null,2)+'\n');
+ const engine={l:f.l,bridge:{data:f.data,file,fatal:''},closed:false,clock:()=>f.now||LATER,cfg:{autonomy:true},identity:()=>who,authorized:()=>true,syncSharingPolicy(){},blocked(message){this.tickReached=message;},tickOnce:LifeEngine.prototype.tickOnce,change(fn){const result=fn(f.l);fs.writeFileSync(file,JSON.stringify(f.data,null,2)+'\n');return result;}};
+ const api={dataDir:(...parts)=>path.join(root,...parts),route:(name,fn)=>routes.set(name,fn),core:{http:{body:async req=>req.body}},dsh:{get:()=>({readSession:async id=>{if(waiting){const gate=waiting;waiting=null;gate.start();await gate.wait;}return {events:structuredClone(f.sourceEvents.get(id))};}})}};
+ installMaintenance(api,()=>engine,()=>true);
+ return {engine,root,call:(route,body)=>routes.get(route)({method:'POST',body}),hold(){let start,release;const started=new Promise(resolve=>{start=resolve;}),wait=new Promise(resolve=>{release=resolve;});waiting={start,wait};return {started,release};}};
+}
+for(const [name,make,route,body]of [['temporal',legacyDerived,'/temporal-scope',f=>({mode:'preview',derivedPlans:[f.link]})],['stage',pollutedStage,'/stage-correction',f=>({mode:'preview',input:f.input})]]){
+ test(`${name} source reads leave actual world guard and tick open and yield to a newly active tool`,async()=>{
+  const f=make(),api=pendingSessionMaintenance(f),gate=api.hold(),pending=api.call(route,body(f));await gate.started;
+  try{
+   assert.equal(!!api.engine.maintenanceBusy,false);await assert.rejects(api.call(route,body(f)),/维护来源正在读取/);await LifeEngine.prototype.tick.call(api.engine);assert.equal(api.engine.tickReached,'等待有效世界身份和现状');
+   assert.equal(LifeEngine.prototype.guard.call(api.engine,{name:'mcp__fish-world__world_now',arguments:{},callId:'new-normal-owner-call',agent:{session:{id:'new-owner-session'}}},false,true),undefined);assert.equal(api.engine.lock.callId,'new-normal-owner-call');
+   await assert.rejects(api.call(route,body(f)),/维护|完全结束/);
+  }finally{gate.release();await pending.catch(()=>{});}
+  await assert.rejects(pending,/完全结束/);assert.equal(!!api.engine.maintenanceBusy,false);assert.equal(f.l.maintenanceOperations,undefined);assert.equal(fs.existsSync(path.join(api.root,'maintenance-backups')),false);
+ });
+ test(`${name} apply rechecks source CAS after an unlocked session read and cannot overwrite a newer source`,async()=>{
+  const f=make(),api=pendingSessionMaintenance(f),preview=await api.call(route,body(f)),gate=api.hold(),pending=api.call(route,{mode:'apply',proposal:preview.proposal,expectedHash:preview.proposalSha256});await gate.started;
+  try{assert.equal(!!api.engine.maintenanceBusy,false);f.l.ownerTasks.find(t=>t.id===f.t.id).source.at++;}finally{gate.release();await pending.catch(()=>{});}
+  await assert.rejects(pending,/变化|来源|原主人/);assert.equal(!!api.engine.maintenanceBusy,false);assert.equal(f.l.maintenanceOperations,undefined);assert.equal(fs.existsSync(path.join(api.root,'maintenance-backups')),false);
+ });
+}

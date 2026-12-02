@@ -121,3 +121,44 @@ export function applyTemporalRepair(l,proposal,{sourceEvents}={}){
  for(const {change,row,applied}of changes)if(!applied)Object.assign(row,structuredClone(change.patch));
  return {changed:changes.filter(item=>!item.applied).length,receipt:structuredClone(proposal)};
 }
+
+const STAGE='fish-world-stage-correction/1',NARRATIVE=['goal','reason','nextStep','trigger'];
+const narratives=row=>Object.fromEntries(NARRATIVE.filter(k=>Object.hasOwn(row,k)).map(k=>[k,row[k]]));
+// LifeEngine reload already converts legacy prose triggers without an update history row.
+const reloadedNarratives=row=>{const value=narratives(row);if(Object.hasOwn(value,'trigger'))value.trigger=/到|抵达/.test(value.trigger)?'arrive':/结束|完成/.test(value.trigger)?'done':value.trigger;return value;};
+function stageUpdateProof(l,p,task,link,sourceEvents){
+ const history=(l.planHistory||[]).find(h=>h.id===p.id&&h.op==='update'&&h.roundId===link.roundId&&h.fromRevision===link.fromRevision&&h.toRevision===link.toRevision);
+ const cost=(l.costs?.rounds||[]).find(c=>c.roundId===link.roundId),round=(l.journal||[]).find(r=>r.id===link.roundId&&r.type==='round');
+ if(!history||history.toRevision!==history.fromRevision+1||!history.before||!cost||cost.planId!==p.id||!round||round.status!=='completed'||session(cost.sessionId)!==session(link.sessionId)||!(l.contextWindow?.windows||[]).some(w=>w.key===cost.windowId&&session(w.sessionId)===session(link.sessionId)))throw Error('阶段修正缺精确原update回合与修订来源');
+ const events=sourceEvents?.get(link.sessionId),prompt=events?.find(e=>e.seq===link.promptSeq),finish=events?.find(e=>e.seq===link.finishSeq);
+ if(prompt?.type!=='user/message'||prompt.data?.source?.kind!=='aurabot'||finish?.type!=='tool/call'||finish.data?.name!=='fish_life_finish'||!(cost.at<=prompt.time&&prompt.time<=finish.time&&finish.time<=history.at))throw Error('阶段修正缺正式原Session事件');
+ const packets=[];for(const b of prompt.data.content||[])if(b.type==='text')for(const line of b.text.split('\n')){const prefix=['完整交接快照（当前任务）：','本轮任务快照：'].find(v=>line.startsWith(v));if(prefix){const value=parsed(line.slice(prefix.length));if(value?.schema===2&&value.currentRound?.id===link.roundId)packets.push(value);}}
+ if(packets.length!==1)throw Error('阶段来源快照缺失或不唯一');const packet=packets[0],old=packet.ownerTasks?.find(t=>t.id===task.id);
+ if(packet.identity?.owner!==l.owner||packet.identity?.persona!==l.persona||p.fishId&&packet.identity.fishId!==p.fishId||!packet.currentRound.events?.includes(p.id)||!old||hash(old.source)!==hash(task.source)||(old.originalPurpose||old.instruction)!==(task.originalPurpose||task.instruction))throw Error('阶段来源不是本计划与精确原主人实例');
+ const args=parsed(finish.data.arguments),operation=args?.planChanges?.find(op=>op.op==='update'&&op.id===p.id&&op.expectedRevision===history.fromRevision);
+ const result=events.find(e=>e.type==='tool/result'&&e.data?.message?.toolCallId===finish.data.callId&&!e.data.message.isError&&e.time>=finish.time&&e.time<=history.at),reply=result&&parsed(result.data.message.content.filter(b=>b.type==='text').map(b=>b.text).join('\n'));
+ if(!operation||hash(narratives(operation.patch||{}))!==hash(narratives(history.patch||{}))||reply?.ok!==true||!reply.preparedPlans?.some(v=>v.op==='update'&&v.id===p.id&&v.revision===history.fromRevision))throw Error('阶段污染update缺成功finish回执或叙述字段不一致');
+ return {history,proof:{roundId:link.roundId,sessionId:link.sessionId,fromRevision:history.fromRevision,toRevision:history.toRevision,historySha256:hash(history),costSha256:hash(cost),prompt:{seq:prompt.seq,sha256:eventHash(prompt)},finish:{seq:finish.seq,callId:finish.data.callId,sha256:eventHash(finish)},result:{seq:result.seq,sha256:eventHash(result)}}};
+}
+/** Restore only the source-proved narrative stage; this never completes work or rewinds actions. */
+export function previewStageCorrection(l,input,{now=Date.now(),sourceEvents}={}){
+ if(!input||Object.keys(input).some(k=>!['planId','expectedRevision','sourceTaskId','sourceAnchor','updates'].includes(k))||!Array.isArray(input.updates)||input.updates.length!==2||!validAt(now))throw Error('阶段修正只接受精确来源，不接受自由patch');
+ const p=(l.plans||[]).find(p=>p.id===input.planId),task=(l.ownerTasks||[]).find(t=>t.id===input.sourceTaskId),anchor=input.sourceAnchor,scope=taskTimeScope(task);
+ if(!l.owner||!l.persona||!p||p.revision!==input.expectedRevision||!['active','pending','blocked','waiting_event'].includes(p.status)||p.owner!==undefined&&p.owner!==l.owner||p.persona!==undefined&&p.persona!==l.persona||task?.owner!==l.owner||task?.persona!==l.persona||typeof anchor!=='string'||anchor.length<4||anchor.length>80||!(task.originalPurpose||task.instruction).includes(anchor)||scope?.mode!=='once'||!scope.endAt)throw Error('阶段修正身份、当前修订或单次来源已变化');
+ const rows=input.updates.map(link=>stageUpdateProof(l,p,task,link,sourceEvents)).sort((a,b)=>a.history.at-b.history.at),first=rows[0].history,last=rows[1].history;
+ if(first.at<=scope.endAt||last.at<=first.at||first.toRevision>last.fromRevision||last.toRevision!==p.revision||!first.before.goal||(p.originalGoal||p.goal)!==(first.before.originalGoal||first.before.goal)||NARRATIVE.some(k=>String(first.before[k]||'').includes(anchor)))throw Error('缺少原始纯工作阶段或精确污染先后链');
+ if(!rows.every(({history})=>NARRATIVE.some(k=>String(history.patch?.[k]||'').includes(anchor))))throw Error('被选update没有引入所核对的旧事项');
+ if((l.planHistory||[]).some(h=>h.id===p.id&&h.op==='update'&&h.at>first.at&&h!==last&&h.at<=now))throw Error('阶段之后还有其他修改，不能覆盖较新安排');
+ const afterFirst={...first.before,...first.patch},afterLast={...last.before,...last.patch};
+ if(hash(narratives(afterFirst))!==hash(narratives(last.before))||hash(narratives(afterLast))!==hash(narratives(p))&&hash(reloadedNarratives(afterLast))!==hash(narratives(p)))throw Error('污染阶段链或当前叙述已变化');
+ const patch=narratives(first.before),removeFields=NARRATIVE.filter(k=>!Object.hasOwn(first.before,k)),operationId='maintenance-'+hash([STAGE,l.owner,l.persona,input]).slice(0,24);
+ return {protocol:STAGE,operationId,owner:l.owner,persona:l.persona,at:now,input:structuredClone(input),expectedRevision:p.revision,beforeHash:hash(p),patch,removeFields,ownerSourceSha256:hash(task.source),proofs:rows.map(r=>r.proof)};
+}
+export function applyStageCorrection(l,proposal,{now=Date.now(),sourceEvents}={}){
+ if(proposal?.protocol!==STAGE||proposal.owner!==l.owner||proposal.persona!==l.persona)throw Error('阶段修正身份已变化');
+ const prior=(l.maintenanceOperations||[]).find(op=>op.operationId===proposal.operationId);if(prior){if(prior.proposalSha256!==hash(proposal))throw Error('阶段修正重复提案已变化');return {changed:0,repeated:true,operationId:proposal.operationId};}
+ const checked=previewStageCorrection(l,proposal.input,{now:proposal.at,sourceEvents});if(hash(checked)!==hash(proposal))throw Error('阶段修正提案或原始来源已变化，conflict');
+ const p=l.plans.find(p=>p.id===proposal.input.planId),before=structuredClone(p);Object.assign(p,structuredClone(proposal.patch));for(const key of proposal.removeFields)delete p[key];p.revision++;p.updatedAt=now;
+ (l.planHistory??=[]).push({op:'maintenance-stage-correction',id:p.id,at:now,operationId:proposal.operationId,fromRevision:before.revision,toRevision:p.revision,before,patch:structuredClone(proposal.patch),removeFields:[...proposal.removeFields],sourceRefs:structuredClone(proposal.proofs),completionClaimed:false});
+ (l.maintenanceOperations??=[]).push({operationId:proposal.operationId,protocol:STAGE,at:now,planId:p.id,proposalSha256:hash(proposal),fromRevision:before.revision,toRevision:p.revision,worldMutations:0,modelCalls:0,qqSends:0,completionClaimed:false});return {changed:1,repeated:false,operationId:proposal.operationId,revision:p.revision};
+}
