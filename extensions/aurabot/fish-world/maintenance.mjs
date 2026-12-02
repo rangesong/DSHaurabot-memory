@@ -6,6 +6,7 @@ import {equivalentPlans,refinementPatch} from './plan-semantics.mjs';
 import {applyPlanChanges,finishPlanCheck} from './plans.mjs';
 import {dayKey,timestamp} from './state.mjs';
 import {sameSession} from './session-identity.mjs';
+import {previewTemporalRepair,applyTemporalRepair} from './temporal.mjs';
 const PROTOCOL='fish-world-maintenance/v1',clone=value=>structuredClone(value),bytes=value=>Buffer.from(JSON.stringify(value,null,2)+'\n');
 const sha=value=>createHash('sha256').update(value).digest('hex'),need=(value,message)=>{if(!value)throw Error(message);};
 const TIMING_KEYS=['workMs','planRecheckMinMs','socialMs','idleMs'];
@@ -149,6 +150,28 @@ export function installMaintenance(api,engineOf,allowed){
    const attemptBackup=previous?safe(root,'maintenance-backups',summary.operationId+'.'+sha(before).slice(0,16)+'.runtime.json'):files.backup;preserve(attemptBackup,before);
    const receipt={protocol:RECHECK,operationId:summary.operationId,status:'prepared',at,input:clone(body),sourceSha256:previous?.sourceSha256||sha(before),backupPath:files.backup,attemptBackupPath:attemptBackup,attemptSourceSha256:sha(before),summary,worldMutations:0,modelCalls:0,qqSends:0};atomic(files.receipt,receipt);
    available(engine);need(!engine.cfg.autonomy,'自动行动已恢复，保留现有计划');engine.change(l=>recheckLife(l,body,{now:at}));atomic(files.receipt,{...receipt,status:'applied',finishedAt:at,targetSha256:sha(fs.readFileSync(engine.bridge.file))});return {ok:true,status:'applied',...summary,receiptPath:files.receipt};
+  }finally{engine.maintenanceBusy=false;}
+ },{access:'panel'});
+ api.route('/temporal-scope',async req=>{
+  need(req.method==='POST','时间范围维护使用POST');need(allowed(),'模块未启用');const body=await api.core.http.body(req),engine=engineOf();available(engine);need(!engine.maintenanceBusy,'维护正在进行');
+  need(body&&typeof body==='object'&&!Array.isArray(body)&&['preview','apply'].includes(body.mode),'时间范围维护操作无效');
+  engine.maintenanceBusy=true;
+  try{
+   const sourceEvents=new Map(),links=body.mode==='preview'?body.derivedPlans||[]:body.proposal?.derivedPlans||[];
+   need(Array.isArray(links),'派生计划需要明确来源列表');
+   if(links.length){const query=api.dsh?.get?.('sessionQuery');need(query?.readSession,'缺少正式只读来源服务');for(const id of new Set(links.map(link=>link.sessionId))){need((engine.l.contextWindow?.windows||[]).some(w=>sameSession(w.sessionId,id)),'派生来源不是本身份世界窗口');const session=await query.readSession(id);need(Array.isArray(session?.events),'派生原Session不可读取');sourceEvents.set(id,session.events);}available(engine);}
+   if(body.mode==='preview'){
+    need(Object.keys(body).every(k=>['mode','ownerTaskIds','planIds','derivedPlans'].includes(k))&&['ownerTaskIds','planIds'].every(k=>body[k]===undefined||Array.isArray(body[k])&&body[k].every(id=>typeof id==='string'&&id.length<=200)),'只接受明确的任务和已核对日程ID');
+    const proposal=previewTemporalRepair(engine.l,{now:engine.clock?.()??Date.now(),ownerTaskIds:body.ownerTaskIds||[],planIds:body.planIds||[],derivedPlans:links,sourceEvents});return {ok:true,proposal,proposalSha256:historyReviewHash(proposal),worldMutations:0,modelCalls:0,qqSends:0};
+   }
+   need(Object.keys(body).every(k=>['mode','proposal','expectedHash'].includes(k))&&historyReviewHash(body.proposal)===body.expectedHash,'时间维护提案哈希不匹配');
+   const operationId='maintenance-'+body.expectedHash.slice(0,24),files=paths(operationId);
+   if((engine.l.maintenanceOperations||[]).some(row=>row.operationId===operationId))return {ok:true,repeated:true,operationId,receiptPath:files.receipt};
+   const trial=clone(engine.l),summary=applyTemporalRepair(trial,body.proposal,{sourceEvents}),before=fs.readFileSync(engine.bridge.file);
+   need(sha(before)===sha(bytes(engine.bridge.data)),'内存账本与磁盘尚未一致，请等待采集结束');fs.mkdirSync(backupRoot,{recursive:true});fs.mkdirSync(receiptRoot,{recursive:true});preserve(files.backup,before);
+   const receipt={protocol:'fish-world-time-scope/1',operationId,status:'prepared',at:engine.clock?.()??Date.now(),sourceSha256:sha(before),backupPath:files.backup,proposal:clone(body.proposal),proposalSha256:body.expectedHash,worldMutations:0,modelCalls:0,qqSends:0};atomic(files.receipt,receipt);
+   engine.change(l=>{applyTemporalRepair(l,body.proposal,{sourceEvents});(l.maintenanceOperations??=[]).push({operationId,protocol:receipt.protocol,at:receipt.at,changed:summary.changed});});
+   atomic(files.receipt,{...receipt,status:'applied',targetSha256:sha(fs.readFileSync(engine.bridge.file))});return {ok:true,changed:summary.changed,operationId,receiptPath:files.receipt,worldMutations:0,modelCalls:0,qqSends:0};
   }finally{engine.maintenanceBusy=false;}
  },{access:'panel'});
  return {inputRoot,receiptRoot,backupRoot};

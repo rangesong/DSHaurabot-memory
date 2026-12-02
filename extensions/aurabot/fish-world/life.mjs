@@ -292,7 +292,7 @@ export class LifeEngine {
     (this.l.ownerTasks||[]).some(task=>task.id===round?.ownerTaskId&&task.journey?.priorActions?.length)?'当前旅程的 journey.priorActions 是原私聊已成功提交动作的历史回执，保留原时间；不得重放、当成新事件分享或据此声称整件事已办完。若回执只是开始活动，按需只读查真实完成通知；保存并执行尚未完成的后续目的，保留原要求中的条件与自主决定。':'',
     '计划续行：说明文字 trigger 不会自动变成定时器。pending/active 必须登记明确 nextAt 或合法 waitCondition（time 的 at，event 的真实事件种类及对象，或 state 等待现场活动结束）；无法确定就保留待定义，不假装已经安排执行。自然精力/饥饿变化和只读查询不是任务进展。当前行程、班次或活动未真实结束时，普通日程等待对应通知；不因另一份日程重复出发、折返或打断。班内已有待办使用现场 task-*，不能用 work 重新上班代替。',
     round?.definitionOnly?(round.kind==='plan-definition'?'本轮只修复最多六条缺触发条件的旧计划：先按需查当前现场及原始历史，已完成或过时的事项用真实证据结清；仍有效才用 fish_life_finish planChanges.update 保存准确 nextAt/合法 waitCondition、status=pending、expectedRevision 与本轮 evidenceIds。不能把旧日程直接改成现在执行，不能重做历史动作，不能提交世界变更或向QQ补报历史。':'本轮只定义主人任务：先核对现场，再用 fish_life_task 保存完整后续步骤与准确时间，不能提交世界变更。原要求需未来执行时保存未来 nextAt，定义完成后正常结束，由后续到期回合执行。'):'',
-    round?.planningOnly?'本轮完成本地每日规划义务：只查现场、用 fish_life_finish 创建或更新对应业务日期的可执行日程，明确 businessAt/windowStart/windowEnd、nextAt 或结构化等待条件。不能用世界动作冒充规划完成，不修改原分享证据要求，不补发旧日程。':'',
+    round?.planningOnly?'本轮完成本地每日规划义务：只查现场、用 fish_life_finish 创建或更新对应业务日期的可执行日程：整日总览填写 planType=daily-overview 与 businessAt；具体未完办事填写 planType=action。明确 businessAt/windowStart/windowEnd、nextAt 或结构化等待条件；身份窗口结束不代表具体办事已过期或完成。不能用世界动作冒充规划完成，不修改原分享证据要求，不补发旧日程。':'',
     round?.availabilityOnly?'本轮仅复查先前已明确满员的岗位：真实 world_now 核对可用位置，正常保存核对结果并结束；不在此轮重新接班。若已空位，程序会按原任务安排后续执行，未知旧动作仍不重做。':''].filter(Boolean).join('\n\n');}
 
   defineTask(input,{sessionId}={}){

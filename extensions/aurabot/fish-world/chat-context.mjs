@@ -1,5 +1,6 @@
 import {clean} from './state.mjs';
 import {mutationOutcomeView} from './mutation-resolution.mjs';
+import {taskTimeEligible} from './temporal.mjs';
 
 const freshnessMs=180000;
 const maxContextChars=1000;
@@ -29,7 +30,7 @@ function activity(value,limit){
 export function chatWorldContext(data={},life={}, {body=true,location=true,now=Date.now()}={}){
   const state=data.state,observedAt=data.at?.state;
   const fresh=!!state&&Number.isFinite(observedAt)&&observedAt>0&&observedAt<=now&&now-observedAt<=freshnessMs;
-  const active=(life.ownerTasks||[]).filter(task=>task?.status==='active'&&(!life.owner||task.owner===life.owner)&&(!life.persona||task.persona===life.persona)&&typeof task.id==='string'&&task.id.length>0&&task.id.length<=128&&!/[\u0000-\u001f\u007f-\u009f]/.test(task.id))
+  const active=(life.ownerTasks||[]).filter(task=>task?.status==='active'&&taskTimeEligible(task,now)&&(!life.owner||task.owner===life.owner)&&(!life.persona||task.persona===life.persona)&&typeof task.id==='string'&&task.id.length>0&&task.id.length<=128&&!/[\u0000-\u001f\u007f-\u009f]/.test(task.id))
     .sort((a,b)=>(Number(b.createdAt)||0)-(Number(a.createdAt)||0));
   const selected=active.slice(0,2);
   const outcomes=mutationOutcomeView(life,{fishId:data.fishId,now,limit:2});

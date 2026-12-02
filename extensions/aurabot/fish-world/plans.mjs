@@ -3,11 +3,12 @@ import {createHash} from 'node:crypto';
 import {dayKey,timestamp,planOpen,planTerminal} from './state.mjs';
 import {inspectPlanTrigger,normalizePlanTriggers,nextPlanWait,matchesPlanEvent} from './plan-triggers.mjs';
 import {proofOfPlanProgress} from './plan-progress.mjs';
+import {ownerPlanOrigin,planTimeScope} from './temporal.mjs';
 
 const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const norm=x=>String(x??'').normalize('NFKC').replace(/\s+/g,' ').trim();
 const unique=x=>[...new Set(x||[])];
-const fields=['goal','reason','nextStep','topic','subject','stage','businessAt','windowStart','windowEnd','nextAt','expiresAt','trigger','waitCondition','status','constraints','semanticAliases','semanticIdentity','sourceEventIds','refinements','destination','steps','expectedAction'];
+const fields=['goal','reason','nextStep','topic','subject','stage','businessAt','windowStart','windowEnd','nextAt','expiresAt','trigger','waitCondition','status','constraints','semanticAliases','semanticIdentity','sourceEventIds','refinements','destination','steps','expectedAction','planType','originTaskId','originSource','purposeSource','timeScope'];
 const terminalOps={complete:'completed',expire:'expired',abandon:'abandoned',block:'blocked',supersede:'superseded',merge:'merged'};
 const object=value=>!!value&&typeof value==='object'&&!Array.isArray(value)&&[Object.prototype,null].includes(Object.getPrototypeOf(value));
 const boundedText=(value,max)=>typeof value==='string'&&value.trim().length>0&&value.length<=max;
@@ -90,6 +91,7 @@ export function preparePlanChanges(l,input,{round={},now=Date.now(),fishId=''}={
   }
   for(const raw of changes){
     const op=String(raw.op||''),supplied=raw.plan||raw.patch||{},p={...supplied,...executionFields(supplied)},old=raw.id?draft.plans.find(x=>x.id===raw.id):null;
+    if((p.planType??old?.planType)==='daily-overview'&&(p.steps?.length||p.destination||p.expectedAction))throw Error('daily-overview总览不能同时登记具体执行契约；具体未完事项使用action');
     if(op!=='create'&&!old)throw Error('未知计划 ID：'+raw.id);
     if(old&&raw.expectedRevision!==old.revision)throw Error('计划版本冲突：'+old.id);
     if(!['create','update',...Object.keys(terminalOps)].includes(op))throw Error('计划增量操作无效');
@@ -97,8 +99,17 @@ export function preparePlanChanges(l,input,{round={},now=Date.now(),fishId=''}={
     let operation;
     if(op==='create'){
       if(!p.goal||!p.reason||!p.nextStep)throw Error('创建计划需要事项、原因和下一步');
+      if(p.planType!==undefined&&!['action','daily-overview'].includes(p.planType))throw Error('计划类型只能是action或daily-overview');
+      if(p.purposeSource!==undefined&&!['owner-current','agent-proposed'].includes(p.purposeSource))throw Error('计划来源只接受owner-current或agent-proposed');
+      const origin=p.purposeSource==='agent-proposed'?null:ownerPlanOrigin(l,p.originTaskId?{...round,ownerTaskId:p.originTaskId}:round,now);
+      if(p.originTaskId&&!origin)throw Error('原主人任务来源不属于当前身份');
+      if(origin?.elapsed){result.push({op:'past-owner-scope',id:'plan-time-hold-'+hash([origin.originTaskId,origin.timeScope?.sourceKey]).slice(0,24),originTaskId:origin.originTaskId,originSource:origin.originSource,timeScope:origin.timeScope,submission:structuredClone(p),reason:'原单次安排已过适用期，保留历史；不生成新的当天主人安排',scheduleIssue:{version:1,code:'past-owner-time-scope',originalDay:origin.timeScope?.day,historicalOnly:true},at:now});continue;}
       const sourceEventIds=unique(p.sourceEventIds||context.sourceEventIds);
       if(sourceEventIds.some(id=>!draft.queue.some(q=>q.id===id)))throw Error('计划来源事件不存在');
+      if(origin?.timeScope?.mode==='once'){
+        p.businessAt=origin.timeScope.startAt||Date.parse(origin.timeScope.day+'T00:00:00+08:00');p.windowStart=p.businessAt;p.windowEnd=origin.timeScope.endAt||Date.parse(origin.timeScope.day+'T00:00:00+08:00')+86400000;
+        if(origin.timeScope.endAt)p.expiresAt=Math.min(timestamp(p.expiresAt)||Infinity,origin.timeScope.endAt);
+      }
       const identity=planIdentity(p,context),logicalKey=logicalPlanKey(p,context);
       const candidate={...p,...identity,sourceEventIds};
       let same=draft.plans.find(x=>x.logicalKey===logicalKey),proof;
@@ -123,10 +134,13 @@ export function preparePlanChanges(l,input,{round={},now=Date.now(),fishId=''}={
         applyPlanChanges(draft,[operation],{now,roundId:round.id,recordHistory:false});result.push(operation);continue;
       }
       const id=same?.id||'plan-'+hash(logicalKey).slice(0,24);
-      const value={...Object.fromEntries(fields.filter(k=>p[k]!==undefined).map(k=>[k,p[k]])),...identity,id,logicalKey,
+      const value={...Object.fromEntries(fields.filter(k=>p[k]!==undefined).map(k=>[k,p[k]])),...identity,id,logicalKey,planType:p.planType||'action',
         revision:same?.revision||1,status:p.status||'pending',nextAt:timestamp(p.nextAt),expiresAt:timestamp(p.expiresAt),
         originalGoal:p.goal,progress:norm(p.progress),constraints:constraintsOf(p),semanticAliases:[],refinements:[],semanticIdentity:semanticPlan({...p,...identity,sourceEventIds},draft,context),sourceEventIds,sourceEvidenceIds:evidenceIds,lastCheckedAt:0,lastProgressAt:now,lastEvidenceFingerprint:'',
         supersedes:[],mergedFrom:[],createdAt:now,updatedAt:now,legacyRequestedId:raw.requestedId||null};
+      for(const key of ['originTaskId','originSource','purposeSource','timeScope'])delete value[key];
+      if(origin){const {elapsed,...bound}=origin;Object.assign(value,bound);}else value.purposeSource='agent-proposed';
+      const timeScope=planTimeScope(value);if(timeScope)value.timeScope=timeScope;
       if(!planOpen(value.status))throw Error('新计划必须使用开放初态，终态需针对已有 ID 明确处置');
       if(same&&same.nextAt!==value.nextAt&&!p.businessAt&&!p.windowStart&&!p.windowEnd&&round.planId!==same.id)throw Error('计划业务窗口不明确，请用已有 ID 更新：'+same.id);
       value.budgetBucket=provedWorkSource(draft,value)?'work':'idle';
@@ -137,7 +151,7 @@ export function preparePlanChanges(l,input,{round={},now=Date.now(),fishId=''}={
       // Scheduling holds are repairable with this round's evidence. A business
       // block still needs its original explicit status transition.
       if(old.status==='blocked'&&old.scheduleIssue?.version===1&&patch.status===undefined&&evidenceIds.length&&['nextAt','waitCondition'].some(key=>key in patch)&&inspectPlanTrigger({...old,...patch,status:'pending'},draft,{now}).valid)patch.status='pending';
-      for(const k of ['topic','subject','stage','businessAt','windowStart','windowEnd'])if(k in patch&&JSON.stringify(patch[k])!==JSON.stringify(old[k]))throw Error('计划身份字段不可变，请创建新阶段并明确替代');
+      for(const k of ['topic','subject','stage','businessAt','windowStart','windowEnd','planType','originTaskId','originSource','purposeSource','timeScope'])if(k in patch&&JSON.stringify(patch[k])!==JSON.stringify(old[k]))throw Error('计划身份字段不可变，请创建新阶段并明确替代');
       if(planTerminal(old.status)&&Object.entries(patch).some(([k,v])=>JSON.stringify(v)!==JSON.stringify(old[k])))throw Error('终态计划不能重新激活或改写');
       if(old.status==='needs_review'&&patch.status&&patch.status!=='needs_review'&&!(raw.reviewed===true&&round.kind==='owner'&&evidenceIds.length))throw Error('历史歧义计划需要主人明确核对');
       if(['blocked','waiting_event'].includes(old.status)&&['pending','active'].includes(patch.status)&&!evidenceIds.length)throw Error('解除阻塞或等待需要新证据');
@@ -169,6 +183,11 @@ export function applyPlanChanges(l,changes,options={}){
 }
 function applyPrepared(l,changes,{now=Date.now(),roundId=null,recordHistory=true}={}){
   for(const change of changes||[]){
+    if(change.op==='past-owner-scope'){
+      l.planProposals??=[];let row=l.planProposals.find(p=>p.id===change.id);
+      if(!row){row={id:change.id,status:'blocked',noticeOnly:true,modelWake:false,originTaskId:change.originTaskId,originSource:structuredClone(change.originSource),timeScope:structuredClone(change.timeScope),reason:change.reason,firstSeenAt:now,repeatCount:0};l.planProposals.push(row);}
+      row.lastSeenAt=now;row.repeatCount++;continue;
+    }
     if(change.op==='propose-refinement'){
       l.planProposals??=[];let row=l.planProposals.find(p=>p.id===change.id);
       if(!row){row={id:change.id,status:'blocked',noticeOnly:true,modelWake:false,candidateIds:change.candidateIds,reason:change.reason,firstSeenAt:now,submissions:[],repeatCount:0};l.planProposals.push(row);}

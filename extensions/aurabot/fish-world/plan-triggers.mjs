@@ -1,3 +1,5 @@
+import {planTimeIssue} from './temporal.mjs';
+
 const eventKinds=new Set(['talk','message','note','friend_request','encounter','work','doorbell','health','done','arrive','feed','like']);
 const socialKinds=['talk','message','note','friend_request'];
 const terminal=new Set(['completed','expired','cancelled','abandoned','superseded','merged']);
@@ -43,6 +45,7 @@ function staleOverview(plan,life,now){
 }
 /** Inspect executable timing without interpreting prose trigger strings. */
 export function inspectPlanTrigger(plan,life={},{now=Date.now()}={}){
+ const timeIssue=planTimeIssue(plan,now);if(timeIssue)return {valid:false,kind:null,nextAt:0,issue:timeIssue};
  const wait=condition(plan.waitCondition),next=absolute(plan.nextAt);
  if(staleOverview(plan,life,now))return {valid:false,kind:null,nextAt:0,issue:{code:'past-daily-overview'}};
  if(plan.status==='waiting_event'&&wait&&wait.kind!=='time')return {valid:true,kind:wait.kind,nextAt:0,waitCondition:wait};

@@ -1,5 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {ownerTaskSnapshot} from './owner-tasks.mjs';
+import {taskTimeScope,taskTimeEligible} from './temporal.mjs';
 import {mkdirSync,writeFileSync,renameSync} from 'node:fs';
 import {dirname} from 'node:path';
 import {planOpen,dayKey} from './state.mjs';
@@ -77,7 +78,7 @@ function progressNotes(p,l){
  if(note&&typeof note.text==='string')out.reportedProgress={verification:'model-reported',instruction:false,at:note.at,roundId:note.roundId,...note.text.length<=1000?{text:note.text}:{excerpt:note.text.slice(0,800),omitted:true,historyReference:planReference(p)}};
  return out;
 }
-const taskPlan=(p,l)=>({...Object.fromEntries(['id','revision','logicalKey','status','goal','reason','topic','subject','stage','nextStep','nextAt','expiresAt','businessAt','windowStart','windowEnd','trigger','waitCondition','sourceEventIds','sourceEvidenceIds','ownerInstructionRevision','lastCheckedAt','lastProgressAt'].filter(k=>p[k]!==undefined).map(k=>[k,p[k]])),...progressNotes(p,l),...taskExecution(p),constraints:(p.constraints||[]).filter(c=>!p.nextStep?.includes(c)),aliasCount:p.semanticAliases?.length||0,refinementCount:p.refinements?.length||0,historyReference:planReference(p)});
+const taskPlan=(p,l)=>({...Object.fromEntries(['id','revision','logicalKey','status','goal','reason','topic','subject','stage','nextStep','nextAt','expiresAt','businessAt','windowStart','windowEnd','trigger','waitCondition','sourceEventIds','sourceEvidenceIds','ownerInstructionRevision','lastCheckedAt','lastProgressAt','planType','originTaskId','originSource','purposeSource','timeScope'].filter(k=>p[k]!==undefined).map(k=>[k,p[k]])),...progressNotes(p,l),...taskExecution(p),constraints:(p.constraints||[]).filter(c=>!p.nextStep?.includes(c)),aliasCount:p.semanticAliases?.length||0,refinementCount:p.refinements?.length||0,historyReference:planReference(p)});
 const byId=rows=>Object.fromEntries(rows.map(row=>[row.id,row]));
 const unconfirmedMutation=row=>{const prefix='mcp__fish-world__world_';if(['go','do','say','update'].some(name=>row.tool===prefix+name))return true;if(row.tool!==prefix+'friends')return false;try{return (typeof row.args==='string'?JSON.parse(row.args):row.args)?.action!=='list';}catch{return true;}};
 export function carryForward(engine,identity,now=Date.now(),round=engine.l.round){
@@ -85,10 +86,10 @@ export function carryForward(engine,identity,now=Date.now(),round=engine.l.round
  const plans=l.plans.filter(p=>ids.has(p.id)).slice(0,12),events=l.queue.filter(q=>eventIds.has(q.id)).slice(0,8);
  return {schema:2,identity:{...identity,fishId:d.fishId},observed:{at:d.at.state,state:d.state,now:d.now},
   currentRound:round&&{id:round.id,events:round.events,kind:round.kind,readOnly:round.readOnly,revision:round.revision},
-  plans:byId(plans.map(p=>taskPlan(p,l))),ownerTasks:ownerTaskSnapshot(l,round),events:byId(events),alerts:byId((l.alerts||[]).filter(a=>a.status==='active').slice(-4)),
+  plans:byId(plans.map(p=>taskPlan(p,l))),ownerTasks:ownerTaskSnapshot(l,round,now),events:byId(events),alerts:byId((l.alerts||[]).filter(a=>a.status==='active').slice(-4)),
   continuationEvidence:continuationEvidence(l,round||{},{now}),
   day:dayKey(now),ledger:l.days[dayKey(now)]||{},limits:Object.fromEntries(['workLimit','idleLimit','socialLimit','shareLimit','singleSpend','dailySpend','stocks','gifts','maxCalls'].map(k=>[k,c[k]])),
-  ownerInstructions:(l.ownerInstructions||[]).slice(-4),revision:l.revision,ownerInstructionRevision:l.ownerInstructionRevision,controls:l.controls,nextIdle:l.nextIdle,
+   ownerInstructions:(l.ownerInstructions||[]).filter(row=>taskTimeEligible({instruction:row.text,source:{at:row.at}},now)).slice(-4).map(row=>{const timeScope=taskTimeScope({instruction:row.text,source:{at:row.at}});return {...row,...timeScope?{timeScope}:{}};}),revision:l.revision,ownerInstructionRevision:l.ownerInstructionRevision,controls:l.controls,nextIdle:l.nextIdle,
   recovery:l.recovery,externalPending:l.externalPending||null,actionPhase:round?.intent?'ready_for_action':round?.identityConfirmed?'ready_for_intent':round?.observation?'need_identity':'need_observation',
   unconfirmed:l.journal.filter(j=>['uncertain','executing'].includes(j.status)&&unconfirmedMutation(j)&&!verifiedMutationResolution(l,j,{fishId:d.fishId,now})).slice(-8).map(j=>({id:j.id,tool:j.tool,status:j.status,reference:{kind:'journal',id:j.id}})),
   resolvedMutationOutcomes:l.journal.flatMap(j=>{const r=verifiedMutationResolution(l,j,{fishId:d.fishId,now});return r?[{callId:j.id,kind:r.kind,originalStatus:j.status,proofSha256:r.proofSha256,noReplay:true,reference:{kind:'journal',id:j.id}}]:[];}).slice(-8),
@@ -115,6 +116,7 @@ export function buildTaskPrompt(engine,events,round,memory=''){
   '最多 '+c.maxCalls+' 次世界调用、约 '+c.turnMs/1000+' 秒。每次世界变更优先 fish_life_action，程序复用本轮成功的现场和身份回执并登记独立意图；不用反复手动查身份或补意图。动作ID须来自当前完整菜单，不把菜谱和物品编号混猜；仅当前自有食材明确坏了且现场声明throw-模板时，可提交throw-加物品原ID，由程序核验丢弃。其它模板不据此放开。缺选项时按返回nextAction查看完整菜单，不能改写依据或换手动路径重试同一错误。world_now的full只列地图，不切换房间。只有当前通道未提供此工具才用 world_now → world_profile({}) → fish_life_intent → 动作的手动路径；身份须是 '+engine.bridge.data.fishId+'。'+(c.stocks?'证券已由主人开启，仍须核对现场和预算。':'证券未开启，禁止自主交易。')+(c.gifts?'赠礼已由主人开启，仍须核对预算。':'贵重赠礼未开启，禁止自主赠礼。')+'单次 '+c.singleSpend+' 贝、每日 '+c.dailySpend+' 贝。只操作世界，不调用电脑或其他平台。',
   '各任务/计划的 nextAt 只调度自身，fish_life_finish.nextAt 仅指定闲时生活的下次整体检查；恢复与步骤定义不代表已经处理生活，不把未来某个任务时间复制过去。expiresAt 仅限业务明确期限。使用北京时间对应13位Unix毫秒。长活动不空等或轮询。无新证据的一次检查之后等待相关通知或状态变化。',
   'ownerTasks 保存目的和进展，只用于记住、续办与判断成果，不是行动许可。originalPurpose/purposeSource 区分当前主人原话和自拟安排；可临时换事做，不必先完成旧任务。需要保存后续时可用 fish_life_task 边做边补步骤，不以未登记、缺步骤或旧状态阻止合法世界动作。到达只完成路程，购买、上工、耗时活动等成果仍以对应真实回执或完成通知判断，不能假报办完。原目的和未完事项保留，遇到条件变化可调整下一步，而不是停手等记录。',
+   'timeScope 的日期锚定原始来源；一次安排过时后只作历史，不能换日称为主人今天的新安排。standing 每日安排继续按实例执行，未完购买不因身份窗口过去而假报完成。整日总览计划填 planType="daily-overview"，具体办事计划填 planType="action"；引用主人目的时用 originTaskId，不把自选安排冒充新主人要求。',
   'fish_life_finish 使用 planChanges 增量操作 create/update/complete/expire/abandon/block/supersede/merge；更新须已有 id、expectedRevision。新计划业务身份 topic/subject/stage/businessAt/windowStart/windowEnd 清晰。同一事项沿用程序稳定 id。换说法或增加条件使用 refinesPlanId 或 update，保留原条件；不是新建事项。新社交回合的相关计划已在快照中。替代和归并给 targetId/targetExpectedRevision。完成/到期必须真实证据 evidenceIds；历史 needs_review 不擅自激活。旧 plans 格式可兼容，但不重复发送完整计划簿。',
   '本轮每个真实事件 id 必须在 events 指定 completed/expired/blocked；计划 id 交给 planChanges，也兼容 events 中明确处置。未确认结果不可重做，恢复轮只读。工作标记完成需要 world_do 成功回执，已过期任务记 expired，不探索或打断班次。社交先按需 world_history 核对原话。',
   '与明确编号的鱼互动前，可以用 fish_person_impression 按需回忆本地已有印象；没有档案不等于没有交往。需要原话仍用 fish_dialogue_history。新认识仅依据本轮已确认的双方往来，可在 fish_life_finish 的 peerImpressions 提供最多两条 fish、text（100到150字，最多180字）、sourceIds（可核对的本轮成功对鱼回执ID）。只概括相处感受及有据的关系，不推测人格；吃饭、衣服、行程等临时状态留在带原时间的往来记录，不写成长期或当前状态。没有可靠新认识就省略；不为建档另开回合、不额外访问世界、不向QQ播报整理过程，也不因补录历史触发分享。',

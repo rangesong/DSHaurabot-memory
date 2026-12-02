@@ -5,6 +5,7 @@ import {sessionKey,sameSession,ownerTaskContext,setOwnerTaskContext} from './ses
 import {finiteActivityFromReceipt} from './finite-activity.mjs';
 import {knownWorldRejection,purchaseReceipt} from './tool-output.mjs';
 import {resolutionAllowsNewOperation,verifiedMutationResolution} from './mutation-resolution.mjs';
+import {taskTimeScope,taskTimeEligible} from './temporal.mjs';
 const WORLD='mcp__fish-world__world_';
 const hash=v=>createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const open=t=>t?.status==='active';
@@ -211,6 +212,7 @@ export function registerJourney(l,input,{sessionId,identity,now,background=false
   if(conflict===replace&&policy==='replace'&&!uncertainTask(l,conflict)&&!ownerTaskInFlight(conflict)){conflict.status='cancelled';conflict.phase='cancelled';conflict.nextAt=0;record(conflict,{kind:'journey-explicitly-replaced',replacedBy:id},now);replacedIds.push(conflict.id);}
   else {pauseFocus(conflict,id,now);pausedIds.push(conflict.id);}
  }
+ const timeScope=taskTimeScope(task);if(timeScope)task.timeScope=timeScope;
  l.ownerTasks??=[];l.ownerTasks.push(task);if(!autonomous)bindPurposeContext(l,sessionId,context,task,now);
  if(background)l.round.ownerTaskId=id;
  purposeFulfillment(task);record(task,{kind:'journey-registered',goal,destination,arrivalStep,completionType,noWorldMutation:true},now);
@@ -233,7 +235,7 @@ export function rememberOwnerTurn(l,identity,{text,sessionId,turnKey,confirmedWo
   context.deferred={text:String(text),turnKey};return null;
  }
  l.ownerTasks??=[];
- const existing=l.ownerTasks.findLast(t=>open(t)&&t.instruction===text&&t.owner===identity.owner&&t.persona===identity.persona);
+ const existing=l.ownerTasks.findLast(t=>open(t)&&t.instruction===text&&t.owner===identity.owner&&t.persona===identity.persona&&taskTimeEligible(t,now));
  if(existing){context.taskId=existing.id;existing.currentSessionId=sessionId;
   const focused=!spec.scheduled&&activateOwnerFocus(l,existing,sessionId,now);
   if(paused(existing))return existing;
@@ -242,7 +244,7 @@ export function rememberOwnerTurn(l,identity,{text,sessionId,turnKey,confirmedWo
  const task={id,revision:1,status:'active',phase:spec.scheduled||!spec.finalAction&&spec.kind!=='planning'?'needs_definition':'pending',scheduleRequired:spec.scheduled,kind:spec.kind,optional:spec.optional,priority:spec.optional?3:0,instruction:String(text),nextStep:String(text),
   owner:identity.owner,persona:identity.persona,originalPurpose:String(text),purposeSource:'owner-current',currentSessionId:sessionId,source:{kind:'current-owner-prompt',sessionId,key,at:now},createdAt:now,updatedAt:now,
   nextAt:spec.scheduled?0:now+180000,finalAction:spec.finalAction,steps:spec.finalAction?[{...clone(spec.finalAction),nextStep:String(text),waitFor:spec.kind==='work'?'settlement':'receipt'}]:[],stepIndex:0,completedSteps:[],receipts:[],history:[],checks:0};
- task.finalAction=task.steps.length?clone(task.steps[0]):null;if(task.kind==='planning')planningState(task,now);l.ownerTasks.push(task);if(!spec.scheduled)activateOwnerFocus(l,task,sessionId,now);purposeFulfillment(task);context.taskId=id;return task;
+ task.finalAction=task.steps.length?clone(task.steps[0]):null;if(task.kind==='planning')planningState(task,now);const timeScope=taskTimeScope(task);if(timeScope)task.timeScope=timeScope;l.ownerTasks.push(task);if(!spec.scheduled)activateOwnerFocus(l,task,sessionId,now);purposeFulfillment(task);context.taskId=id;return task;
 }
 export function taskForExecution(l,exec,{autonomy=false}={}){
  if(!sessionKey(exec.agent?.session?.id))return;
@@ -450,11 +452,11 @@ export function advanceOwnerTasks(l,data,now){
 }
 export function ownerTaskCandidates(l,now,data={}){
  const advisory=t=>t.kind!=='planning'&&!t.availability?.checkOnly&&(t.phase==='needs_definition'||t.phase==='waiting_evidence'||t.phase==='blocked'&&((t.definitionAttempts||0)>=3||['definition-attempt-limit','required-purchase-unproved'].includes(t.contractIssue?.code)));
- return (l.ownerTasks||[]).filter(t=>open(t)&&sameScope(l,t)&&!paused(t)&&!uncertainTask(l,t)&&!(t.notBefore>now)&&((advisory(t)&&!(t.notBefore>now)&&(t.kind!=='work-items'||currentWorkItems(l,data,now))&&(!t.lastCheckedAt||now-t.lastCheckedAt>=600000))||(['pending','ready'].includes(t.phase)||t.phase==='blocked'&&t.availability?.checkOnly)&&t.nextAt>0&&t.nextAt<=now)&&(!t.optional||!data.state?.doing&&data.state?.where?.kind!=='trip'&&!(l.ownerTasks||[]).some(other=>other.id!==t.id&&open(other)&&ownerTaskInFlight(other))))
+ return (l.ownerTasks||[]).filter(t=>open(t)&&sameScope(l,t)&&taskTimeEligible(t,now)&&!paused(t)&&!uncertainTask(l,t)&&!(t.notBefore>now)&&((advisory(t)&&!(t.notBefore>now)&&(t.kind!=='work-items'||currentWorkItems(l,data,now))&&(!t.lastCheckedAt||now-t.lastCheckedAt>=600000))||(['pending','ready'].includes(t.phase)||t.phase==='blocked'&&t.availability?.checkOnly)&&t.nextAt>0&&t.nextAt<=now)&&(!t.optional||!data.state?.doing&&data.state?.where?.kind!=='trip'&&!(l.ownerTasks||[]).some(other=>other.id!==t.id&&open(other)&&ownerTaskInFlight(other))))
  .sort((a,b)=>b.createdAt-a.createdAt).map(t=>({id:t.id,kind:'owner-task',ownerTaskId:t.id,optional:t.optional,priority:t.priority??0,bucket:['work','work-items'].includes(t.kind)?'work':'idle',definitionOnly:false,planningOnly:t.kind==='planning',readOnly:!!t.availability?.checkOnly,text:t.instruction,group:(l.queue||[]).filter(q=>q.ownerTaskIds?.includes(t.id)&&['pending','blocked'].includes(q.status))}));
 }
-export function ownerTaskSnapshot(l,round){
- const tasks=(l.ownerTasks||[]).filter(t=>open(t)&&sameScope(l,t)&&(!round?.ownerTaskId||t.id===round.ownerTaskId||paused(t))).sort((a,b)=>Number(b.id===round?.ownerTaskId)-Number(a.id===round?.ownerTaskId)||Number(paused(a))-Number(paused(b))||b.createdAt-a.createdAt).slice(0,3);
+export function ownerTaskSnapshot(l,round,now=Date.now()){
+ const tasks=(l.ownerTasks||[]).filter(t=>open(t)&&sameScope(l,t)&&(taskTimeEligible(t,now)||t.id===round?.ownerTaskId||ownerTaskInFlight(t)||uncertainTask(l,t))&&(!round?.ownerTaskId||t.id===round.ownerTaskId||paused(t))).sort((a,b)=>Number(b.id===round?.ownerTaskId)-Number(a.id===round?.ownerTaskId)||Number(paused(a))-Number(paused(b))||b.createdAt-a.createdAt).slice(0,3);
  return tasks.map(t=>{
   const compact=paused(t)&&t.id!==round?.ownerTaskId,fields=compact?['id','revision','status','phase','kind','instruction','originalPurpose','purposeSource','ownerCompletionType','focus','nextStep','nextAt']:['id','revision','status','phase','kind','instruction','originalPurpose','purposeSource','ownerCompletionType','focus','fulfillment','nextStep','nextAt','notBefore','finalAction','steps','stepIndex','completedSteps','destination','arrivalEventId','arrivalState','finalActionCallId','source','availability','planning','journey','activity','definitionAttempts','definitionNextAt','contractIssue'];
   const out=Object.fromEntries(fields.filter(k=>t[k]!==undefined).map(k=>[k,t[k]]));
@@ -466,7 +468,8 @@ export function ownerTaskSnapshot(l,round){
    const p=t.planning,completed=p.completed&&typeof p.completed==='object'&&!Array.isArray(p.completed)?p.completed:{};
    out.planning={...Object.fromEntries(['time','timezone','day','businessDay'].filter(k=>p[k]!==undefined).map(k=>[k,p[k]])),completed:typeof p.day==='string'&&Object.hasOwn(completed,p.day)?{[p.day]:completed[p.day]}:{},completedDayCount:Object.keys(completed).length,historyReference:{kind:'tasks',id:t.id}};
   }
-  return out;
+   const timeScope=taskTimeScope(t);if(timeScope)out.timeScope={...timeScope,...!taskTimeEligible(t,now)?{historicalOnly:true,notCurrentInstruction:true}:{}};
+   return out;
  });
 }
 export function ownerTaskPlanningComplete(l,round,now){
