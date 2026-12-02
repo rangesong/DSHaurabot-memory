@@ -4,6 +4,12 @@ import {LifeEngine} from '../extensions/aurabot/fish-world/life.mjs';
 import {newLife} from '../extensions/aurabot/fish-world/state.mjs';
 import {unknownWorldMutationGuard} from '../extensions/aurabot/fish-world/owner-tasks.mjs';
 import {carryForward} from '../extensions/aurabot/fish-world/world-window.mjs';
+import * as resolutions from '../extensions/aurabot/fish-world/mutation-resolution.mjs';
+import {chatWorldContext} from '../extensions/aurabot/fish-world/chat-context.mjs';
+import {historyPage} from '../extensions/aurabot/fish-world/history.mjs';
+import fishModule from '../extensions/aurabot/fish-world/index.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const W='mcp__fish-world__world_',START=Date.parse('2026-11-28T15:07:47.716+08:00'),NOW=Date.parse('2026-12-01T20:00:00+08:00');
 const who={owner:'synthetic-owner',persona:'synthetic-persona'},fishId='synthetic#1';
@@ -60,4 +66,66 @@ test('resolution references survive JSON reload and fail closed if any original 
 test('handoffs cite proved outcomes without telling the model to recover or replay the original purchase',()=>{
  const f=fixture(),packet=carryForward(f.engine,who,NOW);assert.equal(packet.unconfirmed.some(x=>x.id==='unknown-rice'),false);assert.equal(packet.resolvedMutationOutcomes?.length,1);assert.equal(packet.resolvedMutationOutcomes[0].callId,'unknown-rice');assert.equal(packet.resolvedMutationOutcomes[0].originalStatus,'uncertain');assert.equal(packet.resolvedMutationOutcomes[0].noReplay,true);
  assert.equal(f.l.journal[1].status,'uncertain');assert.equal(f.l.recovery,false);
+});
+
+test('the bounded current outcome view revalidates identity and evidence without exposing raw receipts or changing the ledger',()=>{
+ const f=fixture(),before=structuredClone(f.l),view=resolutions.mutationOutcomeView(f.l,{fishId,now:NOW});
+ assert.equal(view.historicalOnly,true);assert.match(view.note,/旧动作.*不再构成当前故障/);assert.match(view.note,/原请求不可重放/);assert.match(view.note,/不证明今天/);
+ assert.deepEqual(view.items,[{callId:'unknown-rice',actionId:'rice',eventAt:START+12284,outcome:'买了1袋大米，花了20贝',noReplay:true}]);
+ assert.ok(JSON.stringify(view).length<=1200);assert.ok(!JSON.stringify(view).includes('Error: Request timed out'));assert.deepEqual(f.l,before);
+ for(const alter of [l=>l.owner='foreign-owner',l=>l.persona='foreign-persona',l=>l.journal[2].result+=' changed',l=>l.mutationResolutions[0].proofSha256='tampered']){
+  const copy=structuredClone(f.l);alter(copy);assert.deepEqual(resolutions.mutationOutcomeView(copy,{fishId,now:NOW}).items,[]);
+ }
+ assert.deepEqual(resolutions.mutationOutcomeView(f.l,{fishId:'other-fish',now:NOW}).items,[]);
+});
+
+test('ordinary chat retains a verified old outcome even when current world state is stale and stays within its existing cap',()=>{
+ const f=fixture(),parse=value=>JSON.parse(value.slice(value.indexOf('\n')+1,value.lastIndexOf('\n')));
+ const stale=chatWorldContext({...f.data,at:{state:NOW-180001}},f.l,{now:NOW}),packet=parse(stale);
+ assert.equal(packet.current.fresh,false);assert.equal(packet.current.where,undefined);assert.equal(packet.currentOutcomes.items[0].actionId,'rice');assert.equal(packet.currentOutcomes.items[0].callId,undefined);assert.match(packet.currentOutcomes.note,/当前核对更正.*不证明今天/);
+ const hostile='"\\'.repeat(1000),state={time:hostile,stage:hostile,where:{text:'合成店'},body:{text:'合成身体'},outfit:{name:'合成外套',look:hostile},doing:{name:'合成散步',since:hostile,until:hostile,with:[hostile,hostile]},weather:{sky:hostile,temp:3}};
+ f.l.ownerTasks=Array.from({length:2},(_,i)=>({id:'task-'+i,owner:who.owner,persona:who.persona,status:'active',instruction:hostile,nextStep:hostile}));
+ const compact=chatWorldContext({...f.data,state},f.l,{now:NOW}),current=parse(compact);
+ assert.ok(compact.length<=1000);assert.equal(current.current.fresh,true);assert.ok(current.current.where);assert.ok(current.current.body);assert.ok(current.current.outfit.name);assert.ok(current.current.doing.name);assert.equal(current.currentOutcomes.items[0].actionId,'rice');
+});
+
+test('two revalidated old calls fit alongside current state even with escaped long fields and active tasks',()=>{
+ const f=fixture(l=>l.journal[1].id='old-call-'+'a'.repeat(36)),other=fixture(l=>{
+  for(const row of l.journal){row.id+='-previous';row.round+='-previous';row.at-=86400000;row.finishedAt-=86400000;row.result=row.result.replaceAll('11-28','11-27');}
+  l.journal[1].id='old-call-'+'b'.repeat(36);for(const window of l.contextWindow.windows)window.at-=86400000;
+ });
+ f.l.journal.push(...other.l.journal);f.l.contextWindow.windows.push(...other.l.contextWindow.windows);f.l.mutationResolutions.push(...other.l.mutationResolutions);
+ const hostile='"\\'.repeat(1000),state={time:hostile,stage:hostile,where:{text:'合成店'},body:{text:'合成身体'},outfit:{name:'合成外套',look:hostile},doing:{name:'合成散步',since:hostile,until:hostile,with:[hostile,hostile]},weather:{sky:hostile,temp:3}};
+ f.l.ownerTasks=Array.from({length:2},(_,i)=>({id:'task-'+i,owner:who.owner,persona:who.persona,status:'active',instruction:hostile,nextStep:hostile}));
+ const result=chatWorldContext({...f.data,state},f.l,{now:NOW}),packet=JSON.parse(result.slice(result.indexOf('\n')+1,result.lastIndexOf('\n')));
+ assert.equal(packet.currentOutcomes.items.length,2);assert.ok(result.length<=1000,`${result.length} characters`);assert.ok(packet.current.where);assert.ok(packet.current.body);assert.ok(packet.current.outfit.name);assert.ok(packet.current.doing.name);
+ for(const character of ['"','\\','\ud800','🐟']){
+  const long=character.repeat(1000),full={time:long,stage:long,where:{text:long},body:{text:long},outfit:{name:long,look:long},doing:{name:long,since:long,until:long,with:[long,long]},weather:{sky:long,temp:Number.MAX_VALUE}};
+  const bounded=chatWorldContext({...f.data,state:full},f.l,{now:NOW}),current=JSON.parse(bounded.slice(bounded.indexOf('\n')+1,bounded.lastIndexOf('\n')));
+  assert.ok(bounded.length<=1000,`${JSON.stringify(character)}: ${bounded.length} characters`);assert.equal(current.currentOutcomes.items.length,2);assert.ok(current.current.where);assert.ok(current.current.body);assert.ok(current.current.outfit.name);assert.ok(current.current.doing.name);
+ }
+});
+
+test('journal history attaches outcomes only to the selected original calls while preserving every raw page and part',()=>{
+ const f=fixture();f.l.journal.push({id:'today-failed-rice',tool:W+'do',args:'{"id":"rice"}',at:NOW,finishedAt:NOW,status:'failed',isError:true,result:'Error: 新购买失败'});
+ const all=JSON.stringify(f.l.journal),before=structuredClone(f.l),first=historyPage(f.l,{kind:'journal'},{fishId,now:NOW});
+ assert.equal(first.text,all.slice(0,1500));assert.equal(first.currentOutcomes.items[0].callId,'unknown-rice');assert.equal(first.nextPart,1);
+ let raw='',part=0;do{const page=historyPage(f.l,{kind:'journal',part},{fishId,now:NOW});raw+=page.text;part=page.nextPart;}while(part!==null);assert.equal(raw,all);
+ const original=historyPage(f.l,{kind:'journal',id:'unknown-rice'},{fishId,now:NOW});assert.equal(original.currentOutcomes.items.length,1);assert.equal(JSON.parse(original.text)[0].status,'uncertain');
+ for(const args of [{kind:'journal',id:'today-failed-rice'},{kind:'journal',offset:4},{kind:'plans'}])assert.equal(historyPage(f.l,args,{fishId,now:NOW}).currentOutcomes?.items.length||0,0);
+ assert.deepEqual(f.l,before);
+});
+
+test('ordinary QQ wiring exposes the same verified old outcome through context state and journal without world or model calls',async t=>{
+ const f=fixture(),directory=fs.mkdtempSync(path.join(process.env.THINKSTAR_TEST_TMP,'outcome-view-'));f.l.controls.stopped=true;
+ fs.writeFileSync(path.join(directory,'runtime.json'),JSON.stringify({...f.data,recent:[],errors:{},state:{where:{text:'旧位置'}},at:{state:NOW-180001}}));
+ const config={enabled:true,ownerQQ:who.owner,persona:{current:who.persona}},builders=[],contexts=[];let dispose;
+ const api={config:()=>config,settings:()=>({autonomy:false,sharing:false}),dataDir:(...parts)=>path.join(directory,...parts),dsh:{get:name=>name==='tools'?{guard:()=>()=>{}}:null,on:()=>()=>{}},lib:()=>({}),on:()=>{},onDispose:fn=>{dispose=fn;},context:fn=>contexts.push(fn),tool:fn=>builders.push(fn),rule:()=>{},command:()=>{},route:()=>{},every:()=>{},later:()=>{},use:()=>null,defineTool:value=>value,log:{info:()=>{},warn:()=>{}},core:{hub:{turnSendersAllOwner:()=>true},http:{}},think:()=>assert.fail('No model calls'),send:()=>assert.fail('No QQ calls')};
+ await fishModule.setup(api);t.after(async()=>{await dispose?.();});
+ const chat={kind:'private',chatId:'private:'+who.owner,userId:who.owner},tools=builders[0]({chat,level:'full',sessionId:'owner-private'});
+ assert.match(contexts[0]({chat}),/"actionId":"rice"/);assert.match(contexts[0]({chat}),/当前核对更正/);
+ const state=(await tools.find(tool=>tool.name==='fish_world_state').execute()).message,packet=JSON.parse(state.split('自动生活：')[1]);assert.equal(packet.currentOutcomes.items[0].callId,'unknown-rice');assert.match(packet.currentOutcomes.note,/不再构成当前故障/);
+ const history=JSON.parse((await tools.find(tool=>tool.name==='fish_life_history').execute({kind:'journal',id:'unknown-rice'})).message);assert.equal(history.currentOutcomes.items[0].callId,'unknown-rice');assert.equal(JSON.parse(history.text)[0].result,'Error: Request timed out');
+ config.persona.current='foreign-persona';assert.ok(!contexts[0]({chat}).includes('"actionId":"rice"'));
+ assert.equal(JSON.parse((await tools.find(tool=>tool.name==='fish_world_state').execute()).message.split('自动生活：')[1]).currentOutcomes.items.length,0);
 });

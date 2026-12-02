@@ -93,3 +93,25 @@ export function resolutionAllowsNewOperation(l,row,exec,{fishId,now=Date.now(),s
  if(row.privateSource?.sourceMessageId===source.sourceMessageId)return false;
  return !l.round||l.round.id!==row.round;
 }
+
+/** A bounded read-only correction to old receipts, never evidence for a new operation. */
+export function mutationOutcomeView(l,{fishId,now=Date.now(),callIds,limit=4,maxChars=1200}={}){
+ const view={historicalOnly:true,note:'当前核对更正：所列已结清旧动作不再构成当前故障；原请求不可重放，不证明今天新动作成功。',items:[]};
+ if(!l?.owner||!l.persona||!fishId)return view;
+ const selected=callIds?new Set(callIds):null,rows=new Map();
+ for(const row of l.journal||[]){const found=rows.get(row.id);rows.set(row.id,found===undefined?row:null);}
+ const candidates=(l.mutationResolutions||[]).filter(r=>(!selected||selected.has(r.callId))&&r.owner===l.owner&&r.persona===l.persona&&r.fishId===fishId).sort((a,b)=>(b.proof?.eventAt||0)-(a.proof?.eventAt||0));
+ const count=Math.max(0,Math.min(8,Number.isSafeInteger(limit)?limit:4)),cap=Math.max(256,Math.min(1200,Number.isSafeInteger(maxChars)?maxChars:1200));
+ for(const candidate of candidates){
+  if(view.items.length>=count)break;
+  const row=rows.get(candidate.callId);if(!row||typeof row.id!=='string'||row.id.length>200)continue;
+  const resolution=verifiedMutationResolution(l,row,{fishId,now});if(!resolution)continue;
+  const proof=resolution.proof,args=parse(row.args),actionId=args?.id;if(typeof actionId!=='string'||actionId.length>80||!Number.isFinite(proof.eventAt))continue;
+  const short=value=>Array.from(String(value||'')).slice(0,48).join('');
+  const outcome=proof.kind==='purchase-completed'?`买了${proof.purchase.quantity}${short(proof.purchase.unit+proof.purchase.label)}，花了${proof.purchase.cost}贝`:proof.kind==='finite-activity'?`${short(proof.label)}已完成`:'';
+  if(!outcome)continue;
+  const item={callId:row.id,actionId,eventAt:proof.eventAt,outcome,noReplay:true};
+  if(JSON.stringify({...view,items:[...view.items,item]}).length<=cap)view.items.push(item);
+ }
+ return view;
+}

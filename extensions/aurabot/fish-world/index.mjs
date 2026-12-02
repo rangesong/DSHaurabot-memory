@@ -19,12 +19,13 @@ import {createWorldToolScope} from './world-tool-scope.mjs';
 import {installWorldRequestSeries} from './world-request-series.mjs';
 import {createPeopleIntegration,createPeopleIdentityVerifier} from './people-integration.mjs';
 import {createPrivateAutonomy} from './private-autonomy.mjs';
+import {mutationOutcomeView} from './mutation-resolution.mjs';
 // Existing host settings stay byte-for-byte unchanged on load; new knobs inherit module defaults until explicitly saved.
 const internalKeys=new Set(['normalMinGapMs','urgentMinGapMs','urgentMaxRoundsPer10Min','planRecheckMinMs','unchangedPlanRoundLimit','roundPromptEstimatedTokenLimit','visibleContextEstimatedTokenLimit','requestAdmissionEstimatedTokenLimit','costGuardEnabled','costSoftLimitCny','costStopLimitCny']);
 const hostDefaults=Object.fromEntries(Object.entries(defaults).filter(([name])=>!internalKeys.has(name)));
 const key=v=>String(v||'').replace(/^session-/,'');
 export default {
-  id:'fish-world',name:'鱼的世界',version:"1.3.44",api:1,panel:'panel.js',
+  id:'fish-world',name:'鱼的世界',version:"1.3.45",api:1,panel:'panel.js',
   description:'同人格的事件处理、自主生活、计划续行和正式 QQ 分享。',defaults:hostDefaults,
   settings:[
     ...[['normalMinGapMs','普通回合最小间隔（毫秒）',180000],['urgentMinGapMs','真实紧急事件最小间隔（毫秒）',30000],['urgentMaxRoundsPer10Min','滚动十分钟紧急最多回合',4],['planRecheckMinMs','同计划复查最小间隔（毫秒）',600000],['workMs','上班兜底巡检间隔（毫秒）',600000],['socialMs','同发送者社交冷却（毫秒）',600000],['idleMs','普通闲时观察间隔（毫秒）',1800000],['unchangedPlanRoundLimit','无进展后等待证据的检查次数',1],['roundPromptEstimatedTokenLimit','本轮新增提示估算门槛',12000],['visibleContextEstimatedTokenLimit','可见历史换窗估算门槛',48000],['requestAdmissionEstimatedTokenLimit','完整请求估算目标',64000],['costSoftLimitCny','每日估算费用软阈值（元）',2],['costStopLimitCny','每日估算费用停止新回合阈值（元）',3]].map(([key,label,value])=>({key,label,type:'number',min:key.endsWith('Ms')?60000:0,max:key.endsWith('Ms')?86400000:1000000,hint:'未保存时沿用模块初值 '+value+'；只影响鱼世界自动生活，保留现有每日额度。Token为估算，费用无逐步硬预算保证。'})),
@@ -73,13 +74,13 @@ export default {
     const startEngine=()=>{if(bridge.fatal||bridge.migrationRequired)return;try{engine=new LifeEngine({bridge,host,settings:()=>api.settings?.()||{},authorized:allowed,identity});}catch{bridge.fatal||='自主生活状态初始化失败，已停止自动流程。';}};
     startEngine();
     const people=createPeopleIntegration({file:api.dataDir('people.json'),bridge,getEngine:()=>engine,identity,apiOrigin:WORLD_API,identityReady:createPeopleIdentityVerifier({file:api.dataDir('people-identity.json'),bridge,credential})});
-    const gate=bridge.migrationRequired?migrationGate(api,bridge,{version:"1.3.44",listAgents:()=>svc('agents')?.list?.()||[]}):null;
+    const gate=bridge.migrationRequired?migrationGate(api,bridge,{version:"1.3.45",listAgents:()=>svc('agents')?.list?.()||[]}):null;
     let gateStatus=bridge.migrationRequired?{ready:false,reason:'旧账本只读，等待静止核查与迁移'}:null;
     offs.push(installUsage(api,()=>engine));
     offs.push(installWorldRequestSeries(api.dsh,{getEngine:()=>engine,identity,scope,chatOfSession:id=>api.core.hub.chatOfSession?.(id)}));
     offs.push(api.dsh.on('session/event',(session,event)=>{noteActionSessionEvent(engine,session,event);if(live&&engine&&!bridge.migrationRequired)try{engine.nativeOwnerMessage(session,event,api.core.hub.chatOfSession?.(session.id));}catch{}}));
     installMaintenance(api,()=>engine,allowed);
-    const status=()=>{const {keyId,life,...snapshot}=bridge.snapshot();return {ok:!bridge.fatal,...snapshot,version:"1.3.44",configured:!!keyId,migrationRequired:!!bridge.migrationRequired,migration:gateStatus,life:engine?.snapshot()||null,wake:!!engine&&allowed()&&engine.cfg.autonomy&&!engine.cfg.observeOnly&&!engine.cfg.stopped};};
+    const status=()=>{const {keyId,life,...snapshot}=bridge.snapshot();return {ok:!bridge.fatal,...snapshot,version:"1.3.45",configured:!!keyId,migrationRequired:!!bridge.migrationRequired,migration:gateStatus,life:engine?.snapshot()||null,wake:!!engine&&allowed()&&engine.cfg.autonomy&&!engine.cfg.observeOnly&&!engine.cfg.stopped};};
     const writeStatus=()=>{if(!live)return;try{const f=api.dataDir('status.json');writeFileSync(f+'.tmp',JSON.stringify(status(),null,2)+'\n');renameSync(f+'.tmp',f);}catch{api.log.warn('鱼世界状态快照写入失败');}};
     api.on('config',()=>engine?.syncSharingPolicy());
     const sync=()=>allowed()&&!bridge.migrationRequired&&!engine?.cfg.stopped?bridge.sync():Promise.resolve();
@@ -98,7 +99,7 @@ export default {
     offs.push(api.dsh.on('tools/pre-execute',async(exec,next)=>{const gate=await next();if(gate.kind!=='allow')return gate;try{await privateAutonomy.prepare(exec);return gate;}catch(error){return {kind:'deny',reason:error.message};}}));
     const requireMutationContext=exec=>{const context=mutationContext(exec);if(!context.worldAuthorized)throw Error('当前回合没有鱼世界行动授权：'+context.reason+'。继续原本聊天或定时任务，不要重试世界变更；只读查询仍可用。');return context;};
     const ensureWorldAction=(chat,sessionId,exec)=>{const context=requireMutationContext(exec);if(!ownerChat(chat))throw Error('不是当前主人私聊');if(context.kind==='owner')ensure(chat,sessionId);return context;};
-    const describe=()=>{const s=status(),l=s.life;return [bridge.context(),s.fatal,l?'自动生活：'+JSON.stringify({busy:l.round&&{kind:l.round.kind,status:l.round.status},blocked:l.blocked,controls:l.settings,usage:l.usage,ownerTasks:ownerTaskSnapshot(l),pending:l.queue.filter(q=>['pending','running','uncertain','blocked'].includes(q.status)),plans:l.plans.slice(-6),nextIdle:l.nextIdle,sharing:l.outbox.slice(-5).map(o=>({text:o.text,state:o.state,receipt:o.receipt}))}):'自动生活未加载'].filter(Boolean).join('\n');};
+    const describe=()=>{const s=status(),l=s.life,i=identity();return [bridge.context(),s.fatal,l?'自动生活：'+JSON.stringify({busy:l.round&&{kind:l.round.kind,status:l.round.status},blocked:l.blocked,controls:l.settings,usage:l.usage,ownerTasks:ownerTaskSnapshot(l),pending:l.queue.filter(q=>['pending','running','uncertain','blocked'].includes(q.status)),plans:l.plans.slice(-6),nextIdle:l.nextIdle,sharing:l.outbox.slice(-5).map(o=>({text:o.text,state:o.state,receipt:o.receipt})),currentOutcomes:mutationOutcomeView(l.owner===i.owner&&l.persona===i.persona?l:undefined,{fishId:bridge.data.fishId})}):'自动生活未加载'].filter(Boolean).join('\n');};
     if(typeof tools?.guard==='function')offs.push(tools.guard(exec=>live&&bridge.migrationRequired&&(/^mcp__fish-world__world_(go|do|say|update)$/.test(exec.name)||exec.name==='mcp__fish-world__world_friends'&&exec.arguments?.action!=='list')?'鱼世界账本迁移只读门禁，等待原写入者停止及迁移回执':undefined));
     const attachEngine=()=>{if(engine&&typeof tools?.guard==='function'&&api.dsh?.on){
       offs.push(tools.guard(exec=>{if(!live)return;const sid=key(exec.agent?.session?.id),chat=api.core.hub.chatOfSession?.(exec.agent?.session?.id);const bg=background.has(sid)||String(chat||'').startsWith('system:ext-fish-world:');if(bg&&!background.has(sid))return '后台尚未完成工具能力校验';
@@ -169,7 +170,7 @@ export default {
           ...(canDefineTask?[define('fish_life_task',taskDescription+' 到达只完成路程。观察型旅程可用action=complete_observation及summary结清，程序自动关联本轮最新真实现场回执，无需手填内部编号；实际购买或上工只按真实回执判断完成；步骤可以边做边补。',taskProperties,['id','expectedRevision'],(args,exec)=>engine.defineTask(args,{sessionId:exec.agent.session.id}))]:[]),
           ...(canSequenceAction(a,tools)?[define('fish_life_action','世界变更优先用此工具：自动补齐缺少的现场、本鱼身份和意图，复用本轮已成功的前置。do.id须来自当前完整菜单，不猜菜谱编号。仅当前自己的食材明确坏了、现场声明throw-模板且程序核验通过时，可用throw-加该物品原ID丢弃；其它模板不据此放开。evidence可省略，由程序按完整动作或目的地编号从本轮真实现场/地点查询选择原行，不需要逐字抄写；不能用模型描述拼接依据。若返回nextAction，先按建议取得完整现场选项；不换手动路径重试同一缺证据动作。已成功或结果未知的动作严格防重。',{tool:{type:'string'},arguments:{type:'string'},category:{type:'string',enum:['daily','work','social','stocks','gift']},cost:{type:'number',description:'预计总支出；购物按当前商品单价乘购买件数核对，不把每件包含的食材份数当购买count。总额无需在原文重复出现；未提交的价格准备错误可纠正后再核，不能重放成功或未知动作。'},evidence:{type:'string'}},['tool','arguments','category','cost'],(args,exec)=>executeSequencedAction({engine,tools,exec},args))]:[]),
           define('fish_life_history','只读分页当前身份账本和旧窗口；每页10条、最多约4000字。part继续读取大回执，原件保留。',{kind:{type:'string',enum:['plans','tasks','proposals','events','journal','windows']},id:{type:'string'},list:{type:'boolean'},offset:{type:'integer',minimum:0},part:{type:'integer',minimum:0},sessionId:{type:'string'},seq:{type:'integer',minimum:0},after:{type:'integer',minimum:0,maximum:8}},[],async args=>{
-            if(!args.sessionId)return {ok:true,message:JSON.stringify(historyPage(engine.l,args))};
+            if(!args.sessionId)return {ok:true,message:JSON.stringify(historyPage(engine.l,args,{fishId:bridge.data.fishId}))};
             if(!(engine.l.contextWindow?.windows||[]).some(w=>w.sessionId===args.sessionId))throw Error('不是当前身份的世界窗口');
             if(!Number.isSafeInteger(args.seq)||args.seq<0)throw Error('需要明确事件序号');
             const q=svc('sessionQuery');if(!q?.readEvent)throw Error('宿主只读查档服务不可用');
@@ -186,7 +187,7 @@ export default {
       const historyTool=api.defineTool({name:'fish_life_history',description:'只读分页当前身份的完整生活账本；每页最多10条，每段1500字符，可用part续读。引用任务id时kind填tasks。只读本地记录，不打开原始宿主会话。',properties:{kind:{type:'string',enum:historyKinds},id:{type:'string'},offset:{type:'integer',minimum:0},part:{type:'integer',minimum:0}},required:['kind'],render:renderLifeTool,execute:async args=>{
         ensure(chat,sessionId);const i=identity();if(engine.l.owner!==i.owner||engine.l.persona!==i.persona)throw Error('生活账本身份与当前主人或人格不匹配');
         if(!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(k=>!['kind','id','offset','part'].includes(k))||!historyKinds.includes(args.kind)||args.id!==undefined&&(typeof args.id!=='string'||args.id.length>256)||['offset','part'].some(k=>args[k]!==undefined&&(!Number.isSafeInteger(args[k])||args[k]<0)))throw Error('只允许按kind、id、offset和part分页查询生活账本');
-        return {ok:true,message:JSON.stringify(historyPage(engine.l,args))};
+        return {ok:true,message:JSON.stringify(historyPage(engine.l,args,{fishId:bridge.data.fishId}))};
       }});
       const dialogueTool=canReadDialogue(findAgent(sessionId),tools)?[api.defineTool({name:'fish_dialogue_history',description:dialogueDescription,properties:dialogueProperties,required:['fish'],render:dialogueRender,execute:(args,exec)=>readDialogue(args,exec,{background:false,chat,sessionId})})]:[];
       return [stateTool,historyTool,...dialogueTool,...personTool({chat,sessionId}),

@@ -1,4 +1,5 @@
 import {clean} from './state.mjs';
+import {mutationOutcomeView} from './mutation-resolution.mjs';
 
 const freshnessMs=180000;
 const maxContextChars=1000;
@@ -31,6 +32,8 @@ export function chatWorldContext(data={},life={}, {body=true,location=true,now=D
   const active=(life.ownerTasks||[]).filter(task=>task?.status==='active'&&(!life.owner||task.owner===life.owner)&&(!life.persona||task.persona===life.persona)&&typeof task.id==='string'&&task.id.length>0&&task.id.length<=128&&!/[\u0000-\u001f\u007f-\u009f]/.test(task.id))
     .sort((a,b)=>(Number(b.createdAt)||0)-(Number(a.createdAt)||0));
   const selected=active.slice(0,2);
+  const outcomes=mutationOutcomeView(life,{fishId:data.fishId,now,limit:2});
+  const currentOutcomes=outcomes.items.length?{note:outcomes.note,items:outcomes.items.map(({actionId,eventAt,outcome})=>({actionId,eventAt,outcome}))}:null;
   const packet=(limit,count)=>{
     const current={fresh, ...(fresh?{observedAt:new Date(observedAt).toISOString()}: {note:'当前世界状态已过时或尚不可用，不要把旧身体、位置或穿着当作此刻事实。'})};
     if(fresh){
@@ -48,7 +51,9 @@ export function chatWorldContext(data={},life={}, {body=true,location=true,now=D
       }
     }
     const tasks=selected.slice(0,count).map(task=>({id:task.id,phase:text(task.phase,24),instruction:text(task.instruction,limit),nextStep:text(task.nextStep,Math.min(limit,72)),...(time(task.nextAt)?{nextAt:time(task.nextAt)}:{}),historyReference:{kind:'tasks',id:task.id}}));
-    return header+JSON.stringify({current,...(tasks.length?{ownerTasks:tasks}:{}),...(active.length>tasks.length?{additionalActiveTasks:active.length-tasks.length}:{})})+historyHint+(fresh&&location?' '+activityHint:'');
+    const history=currentOutcomes?'\n省略≠无/完成；查fish_world_state、fish_life_history。':historyHint;
+    const activityNote=currentOutcomes?'现场纠旧，主人新事实优先，勿臆补活动；null仅无主活动，并行另查，until≠完成。':activityHint;
+    return header+JSON.stringify({current,...(currentOutcomes?{currentOutcomes}:{}),...(tasks.length?{ownerTasks:tasks}:{}),...(active.length>tasks.length&&(!currentOutcomes||tasks.length)?{additionalActiveTasks:active.length-tasks.length}:{})})+history+(fresh&&location?' '+activityNote:'');
   };
   let limit=96,count=selected.length,result=packet(limit,count);
   while(result.length>maxContextChars&&limit>24){limit-=8;result=packet(limit,count);}
