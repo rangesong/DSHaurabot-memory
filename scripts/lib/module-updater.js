@@ -2,7 +2,7 @@ import fs from 'node:fs';import path from 'node:path';import {randomUUID} from '
 import {GitHubClient,githubCredential} from './github-client.js';
 import {snapshotCode,archiveCode,cleanupVerifiedCode} from './code-backups.js';
 function checked(dir){const result=path.resolve(dir);if(fs.lstatSync(result).isSymbolicLink()||fs.realpathSync(result).toLowerCase()!==result.toLowerCase())throw Error('Redirected update directory refused');return result;}
-export async function updateAurabotModule({root,data,apply=false,client,archive=archiveCode}={}){
+export async function updateAurabotModule({root,data,apply=false,client,archive=archiveCode,validateHost}={}){
   if(!path.isAbsolute(data??'')||!path.isAbsolute(root??''))throw Error('Project and Aurabot directories must be absolute');root=checked(root);data=checked(data);
   const target=path.join(data,'modules/thinkstar-memory'),source=path.join(root,'dist/aurabot/thinkstar-memory');checked(path.join(data,'modules'));checked(target);checked(source);
   const old=snapshotCode(target),next=snapshotCode(source),policy=JSON.parse(fs.readFileSync(path.join(root,'release/backup-policy.json')));
@@ -10,8 +10,10 @@ export async function updateAurabotModule({root,data,apply=false,client,archive=
   const summary={verified:true,from:old.version,to:next.version,target,code_only:true,backup_storage:'github_releases'};
   if(!apply)return summary;if(old.tree_sha256===next.tree_sha256)return {...summary,unchanged:true};
   client??=new GitHubClient(policy.repository,{token:githubCredential(policy.repository)});
+  if(validateHost)await validateHost();
   const cloud=await archive(target,{client,tagPrefix:policy.tag_prefix,verificationRoot:path.join(root,'runtime-data/archive-verification')});
   if(!cloud.public_download_verified||!cloud.code_restoration_verified||cloud.tree_sha256!==old.tree_sha256)throw Error('Current code has no matching verified cloud recovery copy');
+  if(validateHost)await validateHost();
   const modulesData=path.join(data,'modules-data'),owner=path.join(modulesData,'thinkstar-memory'),tempRoot=path.join(owner,'update-staging');
   for(const dir of [modulesData,owner,tempRoot]){if(!fs.existsSync(dir))fs.mkdirSync(dir);checked(dir);}
   if(path.dirname(tempRoot)!==owner)throw Error('Unexpected staging location');const id=randomUUID(),stage=path.join(tempRoot,'stage-'+id),previous=path.join(tempRoot,'rollback-'+old.version+'-before-'+next.version+'-'+id);
