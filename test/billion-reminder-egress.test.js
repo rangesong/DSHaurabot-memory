@@ -66,7 +66,13 @@ test('the exact installed owning functions project both final model and summariz
  const require=createRequire(import.meta.url);
  for(const file of ['dist/index.js','dist/agent/dsh-native.js']){
   const source=fs.readFileSync(path.join(folder,file),'utf8'),f=fixture(),policyFile=path.join(process.env.THINKSTAR_TEST_TMP,'reminder-projection.json');
-  const patched=source.includes(BILI_REMINDER_MARKER)?{source}:patchBillionReminderProjection(source,{version,file,policyFile});assert.ok(patched.source.includes(BILI_REMINDER_MARKER));assert.ok(patched.source.includes('helper='+sha(projectReminderWire.toString())));
+  const installedPolicy=source.includes(BILI_REMINDER_MARKER)?path.resolve('D:/DSH/plugins-data/aurabot/modules-data/thinkstar-memory/reminder-projection.json'):policyFile;
+  const patched=patchBillionReminderProjection(source,{version,file,policyFile:installedPolicy});assert.ok(patched.source.includes(BILI_REMINDER_MARKER));assert.ok(patched.source.includes('helper='+sha(projectReminderWire.toString())));
+  if(source.includes(BILI_REMINDER_MARKER)){
+   assert.equal(patchBillionReminderProjection(patched.source,{version,file,policyFile:installedPolicy}).source,patched.source);
+   assert.throws(()=>patchBillionReminderProjection(source+' ',{version,file,policyFile:installedPolicy}),/Unknown installed/);
+   for(const name of ['shedEgressIfOverBudget','requestSummaryBody','executeThreadsReforge'])assert.equal(reminderEngineFunction(source,name).text,reminderEngineFunction(patched.source,name).text);
+  }
   const start=patched.source.indexOf('/*'+BILI_REMINDER_MARKER),shed=reminderEngineFunction(patched.source,'shedEgressIfOverBudget'),summary=reminderEngineFunction(patched.source,'requestSummaryBody'),reforge=reminderEngineFunction(patched.source,'executeThreadsReforge');
   let fetched=null,stopAfterCapture=false,readerFailure=false,policyFailure=false;
   const original=f.ctx.session.pluginSnapshot[0];f.ctx.session.pluginSnapshot=null;f.ctx.session.lastMessages=[];let sourceReads=0;
@@ -82,6 +88,10 @@ test('the exact installed owning functions project both final model and summariz
   assert.ok(fetched);assert.ok(!JSON.parse(fetched).messages[0].content.includes(f.goal));
   assert.equal(f.ctx.session.state.blocks[0].summary,f.summary);assert.ok(patched.source.includes('X-Thinkstar-Reminder-Projection'));
   assert.equal(sourceReads,4);if(file.includes('/agent/'))assert.ok(patched.source.includes('X-Thinkstar-Reminder-Native'));
+  const quote=original.text.split('：').slice(1).join('：');f.rule.origin.sourceId='synthetic-verified-source';f.rule.origin.eventSha256=sha('synthetic-native-event');
+  f.rule.reviewedSummaryReference={kind:'reviewed-summary-reference',quote,start:f.summary.indexOf(quote),quoteSha256:sha(quote),eventSha256:f.rule.origin.eventSha256};delete f.rule.entrySha256;f.rule.entrySha256=sha(JSON.stringify(f.rule));f.ctx.session.state.blocks[0].effectiveMessageIds=['unrelated-source'];
+  assert.ok(!JSON.parse((await context.shedEgressIfOverBudget(f.body,'openai',f.ctx)).body).messages[0].content.includes(f.goal),'the upgraded real wrapper applies the reviewed root even when raw coverage is absent');
+  stopAfterCapture=false;await context.requestSummaryBody({session:f.ctx.session,protocol:'anthropic',url:'http://synthetic.invalid',log(){}},JSON.stringify(built),false);assert.ok(!JSON.parse(fetched).messages[0].content.includes(f.goal));
   readerFailure=true;assert.equal(await context.thinkstarReminderBody(f.body,'openai',f.ctx),f.body);readerFailure=false;
   policyFailure=true;assert.equal(await context.thinkstarReminderBody(f.body,'openai',f.ctx),f.body);policyFailure=false;
   assert.equal(await context.thinkstarReminderBody(f.body,'openai',undefined),f.body);

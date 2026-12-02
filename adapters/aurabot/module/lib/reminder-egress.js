@@ -22,6 +22,8 @@ export function projectReminderWire(body,protocol,ctx,policy,hash,summaryHeader)
   if(!originals.length)continue;
   const origin=originals.filter(message=>base(message.id)===base(raw)&&message.role==='user'&&typeof message.text==='string');
   if(origin.length!==1||hash(origin[0].text)!==rule.origin.wireSha256)continue;
+  const reference=rule.reviewedSummaryReference;
+  const reviewedRoot=rule.status==='expired'&&typeof rule.origin.sourceId==='string'&&/^[a-f0-9]{64}$/.test(rule.origin.eventSha256??'')&&reference?.kind==='reviewed-summary-reference'&&typeof reference.quote==='string'&&reference.quote.length>0&&Number.isSafeInteger(reference.start)&&reference.start>=0&&reference.eventSha256===rule.origin.eventSha256&&reference.quoteSha256===hash(reference.quote)&&origin[0].text.endsWith('：'+reference.quote)&&root.summary.slice(reference.start,reference.start+reference.quote.length)===reference.quote&&root.summary.indexOf(reference.quote)===reference.start&&root.summary.indexOf(reference.quote,reference.start+reference.quote.length)<0;
   if(rule.status!=='expired'){
    const closeRaw=rule.closure?.ref&&state.messageRefs.byRef[rule.closure.ref];
    const close=originals.filter(message=>message.role==='user'&&typeof message.text==='string'&&(closeRaw?base(message.id)===base(closeRaw):message.text===rule.closure?.wireText)&&hash(message.text)===rule.closure?.wireSha256);
@@ -29,7 +31,8 @@ export function projectReminderWire(body,protocol,ctx,policy,hash,summaryHeader)
   }
   const descends=(block,seen=new Set())=>{if(block.blockId===root.blockId)return true;if(seen.size>=32||seen.has(block.blockId))return false;seen.add(block.blockId);return(block.directBlockIds??[]).some(id=>{const parent=state.blocks.find(item=>item.blockId===id);return parent&&descends(parent,seen);});};
   for(const block of state.blocks){
-   if(!block.active||typeof block.summary!=='string'||!descends(block)||!(block.effectiveMessageIds??[]).some(id=>base(id)===base(raw)))continue;
+   if(!block.active||typeof block.summary!=='string'||!descends(block))continue;
+   if(!(block.effectiveMessageIds??[]).some(id=>base(id)===base(raw))&&!(block.blockId===root.blockId&&reviewedRoot))continue;
    // A later fold may combine the old request with a fresh owner's request.
    // Without a line-to-source attribution, retain that combined objective.
    if(block.blockId!==root.blockId){

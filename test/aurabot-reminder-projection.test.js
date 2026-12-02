@@ -127,3 +127,21 @@ test('formal preview and apply re-read with a maintenance budget while automatic
  budgets.length=0;await f.projection.apply({...args,expectedRevision:preview.expectedRevision});assert.ok(budgets.length>=4);assert.ok(budgets.every(ms=>ms===30000),'apply must independently re-read origin/detail/refs with its maintenance budget');
  budgets.length=0;await f.projection.refresh(f.ctx.session);assert.ok(budgets.length>=4);assert.ok(budgets.every(ms=>ms===5000),'normal background refresh must not inherit the maintenance timeout');
 });
+
+test('an explicitly reviewed legacy summary reference projects only its exact root without pretending raw coverage',async t=>{
+ const f=fixture(t),args={...f.args,mode:'reviewed-summary-reference'},preview=await f.projection.preview(args);assert.equal(preview.plan.reviewedSummaryReference.quote,f.request.data.content[0].text.split('：').slice(1).join('：'));
+ await f.projection.apply({...args,expectedRevision:preview.expectedRevision});f.ctx.session.state.blocks[0].effectiveMessageIds=['some-other-real-source'];
+ const policy=JSON.parse(fs.readFileSync(path.join(f.dir,'reminder-projection.json'),'utf8')),body=JSON.stringify({system:'[summary] — '+f.block.topic+'\n'+f.block.summary,messages:[]});
+ assert.equal(projectReminderWire(body,'anthropic',f.ctx,policy,sha,'[summary]').applications.length,1);
+ const root=f.ctx.session.state.blocks[0];root.active=false;const child={...root,blockId:'child',active:true,directBlockIds:[root.blockId]};f.ctx.session.state.blocks.push(child);assert.equal(projectReminderWire(body,'anthropic',f.ctx,policy,sha,'[summary]').body,body,'the manually reviewed root never exempts descendants from raw coverage');
+ root.active=true;child.active=false;await f.projection.refresh(f.ctx.session);const refreshed=JSON.parse(fs.readFileSync(path.join(f.dir,'reminder-projection.json'),'utf8'));assert.ok(refreshed.entries[0].reviewedSummaryReference,'refresh preserves only the unchanged reviewed root');
+ const repeated=await f.projection.preview(args);assert.equal((await f.projection.apply({...args,expectedRevision:repeated.expectedRevision})).entries,1);assert.equal(f.runtime.store.meta('host-reminder-projection/v1',[]).length,1);
+ f.block.summary+='\n原摘要已变化';root.summary=f.block.summary;await f.projection.refresh(f.ctx.session);const next=JSON.parse(fs.readFileSync(path.join(f.dir,'reminder-projection.json'),'utf8')),changedBody=JSON.stringify({system:'[summary] — '+f.block.topic+'\n'+f.block.summary,messages:[]});assert.equal(projectReminderWire(changedBody,'anthropic',f.ctx,next,sha,'[summary]').body,changedBody,'a changed root hash cannot inherit the manual exception');assert.ok(next.entries.every(entry=>!entry.reviewedSummaryReference||entry.block.summarySha256!==sha(f.block.summary)));
+});
+
+test('reviewed summary mode rejects an ambiguous quote a live new request and non-expiry outcomes',async t=>{
+ const f=fixture(t),args={...f.args,mode:'reviewed-summary-reference'};
+ f.block.summary+='\n'+f.request.data.content[0].text;await assert.rejects(()=>f.projection.preview(args),/唯一完整原话/);f.block.summary=f.block.summary.slice(0,-('\n'+f.request.data.content[0].text).length);
+ await assert.rejects(()=>f.projection.preview({...args,status:'completed',closureSeq:30}),/仅用于已过期/);
+ f.runtime.ingest({scope:f.scope,text:'以后每天晚上提醒我拿合成包裹',role:'user',source_id:'new-current',occurred_at:f.runtime.clock(),process:false,provenance:{kind:'host_message',speaker_id:'100',host_message_id:'new-current'}});await assert.rejects(()=>f.projection.preview(args),/现行事项/);
+});
