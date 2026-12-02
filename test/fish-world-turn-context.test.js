@@ -24,6 +24,30 @@ test('a current DSH panel user request carries owner authority without a QQ spea
  assert.equal(result.kind,'owner');assert.equal(result.worldAuthorized,true);assert.equal(result.reason,'current-private-ui-source');assert.equal(result.sourceMessageId,'user-one');assert.equal(result.evidence,'events');assert.equal(JSON.stringify(f.events),saved);
  for(const source of [{kind:'user'},{kind:'user',rpcId:''},{kind:'user',rpcId:'   '},{kind:'user',rpcId:3},{kind:'retry',rpcId:'synthetic-retry'}])assert.equal(fixture(source).read().worldAuthorized,false);
 });
+
+const repeatNotice={kind:'repeat-tool-reminder',form:'notice',summary:'mcp__fish-world__world_now × 3'};
+function afterNotice(f,source=repeatNotice){
+ f.append('user/message',message(source,'repeat-notice','Repeated tool call detected'));
+ f.append('tool/call',{turn:1,step:2,name,callId:'after-notice',arguments:'{}'});f.exec.callId='after-notice';return f;
+}
+test('a native repeat-tool notice preserves the actual current owner UI or opted-in autonomy source',()=>{
+ for(const source of [owner,{kind:'user',rpcId:'synthetic-rpc'},{kind:'aurabot',speaker:{role:'guest',chat:'private'}}]){
+  const f=afterNotice(fixture(source));f.options.allowPrivateAutonomy=true;const before=JSON.stringify(f.events),result=f.read();
+  assert.equal(result.worldAuthorized,true);assert.equal(result.sourceMessageId,'user-one');assert.equal(result.sourceSeq,1);assert.equal(result.turn,1);assert.equal(result.kind,source.speaker?.role==='guest'?'autonomy':'owner');assert.equal(JSON.stringify(f.events),before);
+ }
+ const disabled=afterNotice(fixture({kind:'aurabot',speaker:{role:'guest',chat:'private'}}));assert.equal(disabled.read().worldAuthorized,false);
+});
+test('a repeat-tool notice cannot create authority skip a real later source or revive a closed turn',()=>{
+ const web=afterNotice(fixture(schedule,batch([reminder('浏览网页')])));assert.equal(web.read().kind,'schedule');assert.equal(web.read().worldAuthorized,false);
+ const world=afterNotice(fixture(schedule,batch([reminder('在鱼世界去超市买米')])));world.options.allowWorldSchedule=allowsExplicitWorldSchedule;assert.equal(world.read().kind,'schedule');assert.equal(world.read().worldAuthorized,true);
+ for(const source of [{kind:'repeat-tool-reminder'},{kind:'repeat-tool-reminder',form:'command'},{kind:'unknown'},{kind:'user'}])assert.equal(afterNotice(fixture(),source).read().worldAuthorized,false);
+ const later=fixture();later.append('user/message',message({kind:'unknown'},'real-later-source'));afterNotice(later);assert.equal(later.read().worldAuthorized,false);
+ const noSource=fixture();noSource.events.splice(1,1);afterNotice(noSource);assert.equal(noSource.read().worldAuthorized,false);
+ const closed=fixture();closed.append('turn/end',{turn:1});closed.append('turn/start',{turn:2});afterNotice(closed);assert.equal(closed.read().worldAuthorized,false);
+ const aborted=afterNotice(fixture()),controller=new AbortController();controller.abort();aborted.exec.signal=controller.signal;assert.equal(aborted.read().worldAuthorized,false);
+ const derived=fixture();delete derived.session.eventAt;delete derived.session.seq;derived.session.deriveMessages=()=>[message(owner),message(repeatNotice,'notice')];assert.equal(derived.read().sourceMessageId,'user-one');
+ derived.session.deriveMessages=()=>[message(repeatNotice,'notice')];assert.equal(derived.read().worldAuthorized,false);
+});
 test('private autonomy explicitly permits this current host prompt without pretending it is owner input',()=>{
  const f=fixture({kind:'aurabot',speaker:{role:'guest',chat:'private'}},'合成主动生活提示'),saved=JSON.stringify(f.events);
  assert.equal(f.read().worldAuthorized,false);f.options.allowPrivateAutonomy=true;const result=f.read();
@@ -124,5 +148,7 @@ test('actual installed Session APIs distinguish owner, UI, autonomy and web sche
  assert.equal(worldTurnContext(exec,options).worldAuthorized,false);assert.equal(worldTurnContext(exec,{...options,allowPrivateAutonomy:true}).kind,'autonomy');
  session.append('turn/end',{turn:3,reason:{kind:'completed'}});session.append('turn/start',{turn:4});session.append('user/message',message({kind:'user',rpcId:'synthetic-native-rpc'},'ui-native','合成面板输入'),{surfaceOp:'append'});session.append('tool/call',{turn:4,step:1,callId:'native-four',name,arguments:'{}'});exec.callId='native-four';
  assert.equal(worldTurnContext(exec,options).kind,'owner');assert.equal(worldTurnContext(exec,options).reason,'current-private-ui-source');
+ session.append('user/message',message(repeatNotice,'native-repeat-notice'),{surfaceOp:'append'});session.append('tool/call',{turn:4,step:2,callId:'native-after-notice',name,arguments:'{}'});exec.callId='native-after-notice';
+ assert.equal(worldTurnContext(exec,options).kind,'owner');assert.equal(worldTurnContext(exec,options).sourceMessageId,'ui-native');assert.equal(worldTurnContext(exec,options).turn,4);
  t.diagnostic(JSON.stringify({actualSession:true,modelCalls:0,qqSends:0,realApiCalls:0}));
 });

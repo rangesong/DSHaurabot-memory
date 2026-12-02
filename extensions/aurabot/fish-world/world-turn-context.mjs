@@ -1,10 +1,12 @@
 const contextKinds=new Set(['runtime-context','time-context','system-context','memory-context','system-prompt']);
 const plain=value=>!!value&&typeof value==='object'&&!Array.isArray(value)&&[Object.prototype,null].includes(Object.getPrototypeOf(value));
 const unknown=(reason,evidence='unavailable')=>({kind:'unknown',worldAuthorized:false,reason,evidence});
+// The native repetition notice is context, not a new speaker or authorization.
+const contextMessage=message=>contextKinds.has(message?.source?.kind)||plain(message?.source)&&message.source.kind==='repeat-tool-reminder'&&message.source.form==='notice';
 /** Verify the latest native owner message, never a matching quote inside its injected history. */
 export function verifyCurrentOwnerPurposeSource(events,{sessionId,owner,sourceMessageId,ownerText}={}){
  if(!Array.isArray(events)||typeof sessionId!=='string'||!sessionId||typeof owner!=='string'||!owner||typeof sourceMessageId!=='string'||typeof ownerText!=='string')throw Error('缺少当前主人消息的正式来源');
- const event=events.findLast(e=>e?.type==='user/message'&&!contextKinds.has(e.data?.source?.kind)),message=event?.data,source=message?.source;
+ const event=events.findLast(e=>e?.type==='user/message'&&!contextMessage(e.data)),message=event?.data,source=message?.source;
  if(message?.id!==sourceMessageId||message.role!=='user'||source?.kind!=='aurabot'||source.speaker?.role!=='owner'||source.speaker?.chat!=='private')throw Error('当前原始输入已变化，不能恢复旧命令');
  const blocks=(message.content||[]).filter(c=>c?.type==='text'&&typeof c.text==='string'&&c.text.startsWith('【私聊】['));
  if(blocks.length!==1)throw Error('当前主人正文不唯一，不能从历史资料猜测');
@@ -104,7 +106,7 @@ export function worldTurnContext(exec,{ownerChatId,chatOfSession,allowWorldSched
    for(let index=end-1;index>=0;index--){
     const event=current.events[index];if(event.type!=='user/message')continue;
     const message=event.data;
-    if(contextKinds.has(message?.source?.kind))continue;
+    if(contextMessage(message))continue;
     return classify(message,{allowWorldSchedule,allowPrivateAutonomy},{evidence:'events',turn:current.turn,sourceSeq:event.seq,sourceMessageId:message?.id||'',callRecorded:exact>=0});
    }
    return unknown('no-user-source-in-current-turn','events');
@@ -114,7 +116,7 @@ export function worldTurnContext(exec,{ownerChatId,chatOfSession,allowWorldSched
   if(typeof session.deriveMessages!=='function')return unknown('source-api-unavailable');
   const messages=session.deriveMessages();if(!Array.isArray(messages))return unknown('invalid-derived-messages','derived');
   for(let index=messages.length-1;index>=Math.max(0,messages.length-8192);index--){
-   const message=messages[index];if(message?.role!=='user'||contextKinds.has(message.source?.kind))continue;
+   const message=messages[index];if(message?.role!=='user'||contextMessage(message))continue;
    return classify(message,{allowWorldSchedule,allowPrivateAutonomy},{evidence:'derived',turn:null,sourceMessageId:message.id||'',callRecorded:false});
   }
   return unknown('no-retained-user-source','derived');
