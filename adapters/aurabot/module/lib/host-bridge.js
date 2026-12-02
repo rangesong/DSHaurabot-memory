@@ -19,6 +19,8 @@ import { observeHostActivity } from './host-activity.js';
 import {reactionMedia} from './reaction-media.js';
 import {hostSelfActions} from './host-self-actions.js';
 import {hostSelfReadTools} from './host-self-reading.js';
+import {createReminderLifecycle} from './reminder-lifecycle.js';
+import {createReminderProjection} from './reminder-projection.js';
 
 const MODULE=manifest.id,BASE='/aurabot/api/ext/'+MODULE+'/atlas';
 const INSTANCES=Symbol.for('thinkstar.aurabot.instances.v1');
@@ -47,6 +49,8 @@ export async function startThinkstar(api){
   const embedding=hostEmbedder(api);runtime.semantic.configure(embedding);
   const selfActions=hostSelfActions(api,{active:()=>available()&&settings().nightReflectionEnabled===true&&settings().mode==='active',onActivity:value=>runtime.dialogue.activity(value)});
   const coordinator=new ContextCoordinator(api,{runtime,allowedChat,persona});
+  let reminderProjection;
+  const reminders=createReminderLifecycle(api,{runtime,active:()=>available()&&settings().mode==='active',persona,onChange:()=>{coordinator.clear();promptCache.clear();reminderProjection?.publish();}});
   const nativePolicy=new NativeGroupPolicy(runtime,{persona,enabled:available,allowed:row=>(!row.uid||remembers(row.uid))&&(!row.about||remembers(row.about))});
   const groupCleanup=new GroupCleanup(runtime,{persona,policy:nativePolicy,nativePage:args=>api.use('memory')?.retirementSources?.(args),vaultPage:args=>api.use('history-vault')?.retirementSources?.(args),allowed:row=>allowedChat(row.chatId)&&(!row.uid||remembers(row.uid))&&(!row.about||remembers(row.about))});
   runtime.externalGroupCoverage=()=>Object.fromEntries([['native_memory','memory'],['history_vault','history-vault']].map(([key,id])=>[key,api.use(id)?.preparationPolicyStatus?.()?.connected?'covered_with_conservative_holds':key==='native_memory'?'uncovered_unstructured_recall':'uncovered_independent_injection']));
@@ -66,6 +70,7 @@ export async function startThinkstar(api){
     const task=Promise.resolve().then(fn);pending.add(task);task.then(()=>pending.delete(task),()=>pending.delete(task));return task;
   };
   const noteError=error=>{lastError={at:Date.now(),code:error?.code??'HOST_OPERATION_FAILED'};try{if(!runtime.store.closed)runtime.dialogue.activity({id:'error:'+lastError.code,category:'error',title:'操作暂缓：'+lastError.code,status:'failed',at:lastError.at,detail:{code:lastError.code}});}catch{}try{api.log.warn('Thinkstar 操作暂缓：'+lastError.code);}catch{}};
+  reminderProjection=createReminderProjection(api,{runtime,active:()=>available()&&settings().mode==='active',persona,onError:noteError});
   const remembers=uid=>{
     if(api.isOwner(uid))return true;
     const memory=api.use('memory');
@@ -108,7 +113,8 @@ export async function startThinkstar(api){
     try{
       if(msg?.raw?.simulated||msg?.role==='assistant'||msg?.source?.kind&&msg.source.kind!=='user')return false;
       const stamp=Number(msg?.raw?.time),at=Number.isFinite(stamp)&&stamp>0?Math.round(stamp*1000):null;
-      const media=reactionMedia(msg),result=capture({chatId:msg?.chatId,text:msg?.text||media.map(x=>x.label).join(' '),uid:msg?.userId,name:msg?.nickname,hostId:cleanId(msg?.messageId),at,extra:{reaction_media:media}});
+      const media=reactionMedia(msg),result=capture({chatId:msg?.chatId,text:msg?.text||media.map(x=>x.label).join(' '),uid:msg?.userId,name:msg?.nickname,hostId:cleanId(msg?.messageId),at,extra:{reaction_media:media,reply_to_message_id:cleanId(msg?.replyId??msg?.reply?.id??msg?.raw?.reply?.id)||null}});
+      if(result&&!result.replayed){reminders.observe({msg,receipt:result});reminderProjection.recordIngress({msg,receipt:result});}
       if(result&&!result.replayed&&settings().mode==='active'){
         const source_filter=source=>!!source&&sourceAllowed(source,msg.chatId),feedback=runtime.dialogue.onUser({source_id:result.source_id,reply_to:cleanId(msg?.reply?.id??msg?.raw?.reply?.id)||null,source_filter});
         if(feedback?.interpretation.review_pending&&runtime.config.W3.feedback_immediate_review)track(()=>runtime.dialogue.reflect(client,{mode:'interactive',scope:result.scope,allowSource:source_filter})).catch(noteError);
@@ -266,6 +272,7 @@ export async function startThinkstar(api){
   let stopActivity=()=>{};
   function prompt(content,info){
     if(!available()||settings().mode!=='active'||!Array.isArray(content)||!allowedChat(cleanId(info?.chat?.chatId)))return content;
+    try{reminderProjection.bindPrompt(content,info);}catch(error){noteError(error);}
     const query=String(info?.queryText??'').trim();if(!query)return content;
     const scope=runtime.addScope(context(info.chat.chatId)).id,controls=runtime.controls('W2',scope,query),precise=/\b[A-Z][A-Z0-9_-]*\d[A-Z0-9_-]*\b|\d{3,}/i.test(query),ambiguous=/以前|之前|那次|那件|类似|大概|记得|印象|当时|累|疲惫/.test(query);
     const canVector=controls.vector_enabled&&embedding.embed&&!precise&&runtime.semantic.status().indexed_documents>0,canRerank=controls.rerank_enabled&&settings().allowHostModel&&ambiguous;
@@ -337,8 +344,8 @@ export async function startThinkstar(api){
     chatImpression:chat=>{const chatId=cleanId(chat?.chatId);if(!allowedChat(chatId))return null;return runtime.directory({scope:runtime.addScope(context(chatId)).id,region:'M4'});},
     associate:({chat,id}={})=>{const chatId=cleanId(chat?.chatId),scope=scopeId(context(chatId));if(!allowedChat(chatId)||!allowedMemory(runtime.memory(id,scope),chatId))fail('该范围没有可用记忆。');const result=runtime.associate({scope,id});return {...result,items:result.items.filter(item=>allowedMemory(runtime.memory(item.id,scope),chatId))};},
     async dispose(){
-      if(closing)return closing;active=false;selfActions.stop();stopActivity();hostContext.stop();compat.detach();client.stop();runtime.semantic.stop();promptCache.clear();runtime.live.enabled=false;
-      closing=(async()=>{await Promise.allSettled([...pending]);runtime.close();if(registry.get(file)===exports)registry.delete(file);})();return closing;
+      if(closing)return closing;active=false;selfActions.stop();stopActivity();hostContext.stop();const reminderClosing=reminderProjection.dispose();compat.detach();client.stop();runtime.semantic.stop();promptCache.clear();runtime.live.enabled=false;
+      closing=(async()=>{await reminderClosing;await Promise.allSettled([...pending]);runtime.close();if(registry.get(file)===exports)registry.delete(file);})();return closing;
     },
   };
   registry.set(file,exports);
@@ -350,6 +357,9 @@ export async function startThinkstar(api){
     stopActivity=observeHostActivity(api,{runtime,active:()=>available(),allowedChat,persona});
     runtime.dialogue.activity({id:'module-start:'+manifest.version,category:'status',title:'Thinkstar '+manifest.version+' 已启动',detail:{version:manifest.version,embedding:embedding.embed?'local_available':embedding.error,background:'view_only_pause'}});
     api.on('message',onMessage);api.on('chat/log',onJournal);api.on('activity',onActivity);api.on('send',onSend);api.on('prompt',prompt);
+    api.route('/reminder-projection/preview',req=>track(async()=>{if(req.method!=='POST')fail('请使用 POST');return reminderProjection.preview(await api.core.http.body(req));}),{access:'panel'});
+    api.route('/reminder-projection/apply',req=>track(async()=>{if(req.method!=='POST')fail('请使用 POST');return reminderProjection.apply(await api.core.http.body(req));}),{access:'panel'});
+    api.route('/reminder-projection/status',()=>reminderProjection.status(),{access:'panel'});
     api.context?.(({chat,sessionId})=>contextFor(chat,{sessionId}));compat.refresh();
     api.every(1000,()=>{try{tick();}catch(error){noteError(error);}},'Thinkstar 交接与分层治理');
     api.tool(({chat})=>{

@@ -44,6 +44,15 @@ test('real adapter keeps assistant output outside user input roots and injects a
   const output=await f.emit('prompt',[{type:'text',text:'现在要不要提醒我吃饭'}],{chat,sessionId:'learning',queryText:'现在要不要提醒我吃饭'})[0];assert.ok(output.some(b=>b.text?.includes('先核对最近原话')));
 });
 
+test('the real message and final reply hooks close a unique one-off from a contextual owner completion without sending',async t=>{
+  const observers=new Map(),f=await fixture(t,{dsh:{get:()=>null,on:(name,fn)=>{observers.set(name,fn);return()=>observers.delete(name);}}});f.api.send=()=>assert.fail('QQ sending is forbidden');
+  const now=Date.now();f.emit('message',message('once-request','今天晚上回房间时提醒我把合成洗衣液拿回去',{raw:{time:(now-5000)/1000}}));f.timers[0]();
+  f.emit('message',message('going-back','我回房间了',{raw:{time:(now-1000)/1000}}));const content=await f.emit('prompt',[{type:'text',text:'我回房间了'}],{chat,sessionId:'reminder-completion',queryText:'我回房间了'})[0];
+  for await(const chunk of observers.get('llm/stream')({sessionId:'reminder-completion',messages:[{role:'user',source:{kind:'aurabot'},content}]},()=>({async *[Symbol.asyncIterator](){yield {type:'block-end',block:{type:'text',text:'别忘了把合成洗衣液拿回去。'}};yield {type:'finish',reason:{kind:'stop'}};}}))){}
+  assert.deepEqual(f.emit('message',message('done','带了带了',{raw:{time:(Date.now()+1500)/1000}})),[false]);
+  const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});try{const items=db.prepare("SELECT json FROM memories WHERE kind='intent'").all().map(row=>JSON.parse(row.json));assert.equal(items.length,1);assert.equal(items[0].attributes.status,'completed');assert.ok(items[0].attributes.closure.source_id.endsWith(':input:host_message:done'));}finally{db.close();}
+});
+
 test('ordinary reaction schedules a capped background model review without sending QQ',async t=>{
   const observers=new Map(),f=await fixture(t,{dsh:{get:()=>null,on:(n,fn)=>{observers.set(n,fn);return()=>observers.delete(n);}}});f.settings.allowHostModel=true;let calls=0;
   f.api.ask=async({text})=>{calls++;const input=JSON.parse(text);return JSON.stringify({items:input.items.map(x=>({id:x.id,is_feedback:true,meaning:'comfort',reason:'接住先前道歉'}))});};
