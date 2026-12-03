@@ -78,3 +78,75 @@ test('private autonomy accepts the native dashed rice quote while preserving qua
  f.engine.result(first.exec,{isError:false,content:[{type:'text',text:'好的，你买了合成大米，花了40贝。'}]});await assert.rejects(()=>f.act('do',{id:'rice',count:2,request_id:'different'},'different-call'),/禁止.*重复/);
  const limited=await fixture({singleSpend:19},{now});await assert.rejects(()=>limited.act('do',{id:'rice',count:1}),/消费预算/);assert.equal(limited.engine.l.journal.filter(row=>row.tool===W+'do').length,0);
 });
+
+const spoiledHome=['11-29 周日 15:00 · 晴 6°C','你在：家 · 厨房','你的家（合成住所）· 不要的东西 world_do 填 throw- 加 id 扔掉，count 是扔几件','你的食材（做饭用）：鸡蛋 egg 5 个（坏了）、大米 rice 1 袋'].join('\n');
+function oldDiscard(f,overrides={}){
+ const row={id:'old-egg-call',tool:W+'do',args:'{"id":"throw-egg","count":5,"request_id":"old-egg-request"}',status:'failed',isError:true,result:'Error: Error POSTing to endpoint: ',at:at-3600000,finishedAt:at-3595000,sessionId:f.agent.session.id,round:null,privateSource:{...source,sourceMessageId:'old-prompt',turn:2},fishId:f.data.fishId,...who,...overrides};
+ f.engine.l.journal.push(row);return row;
+}
+test('private autonomy accepts the original spoiled-food template without inventing a live round or receipt',async()=>{
+ const f=await fixture({}, {now:spoiledHome}),r=await f.act('do',{id:'throw-egg',count:2});
+ assert.equal(r.denial,undefined);assert.equal(r.approved.cost,0);assert.equal(r.approved.evidence,spoiledHome.split('\n').at(-1));
+ assert.equal(f.engine.l.round,null);assert.deepEqual(f.trace.map(e=>e.name),[W+'now',W+'profile']);
+ assert.ok(f.engine.l.journal.every(row=>row.round===null));assert.equal(f.engine.l.journal.filter(row=>row.tool===W+'do').length,1);
+});
+test('a new source may discard freshly observed remaining spoiled eggs without resolving or replaying the old unknown result',async()=>{
+ const f=await fixture({}, {now:spoiledHome}),old=oldDiscard(f),before=structuredClone(old),r=await f.act('do',{id:'throw-egg',count:2,request_id:'new-egg-request'});
+ assert.equal(r.denial,undefined);assert.deepEqual(old,before);assert.equal(f.engine.l.mutationResolutions?.length||0,0);
+ f.engine.result(r.exec,{isError:true,content:[{type:'text',text:'Error: Error POSTing to endpoint: '}]});
+ f.state.source={...source,sourceMessageId:'next-prompt',turn:4};f.engine.clock=()=>at+60000;
+ const again=await f.act('do',{id:'throw-egg',count:1,request_id:'third-request'},'third-call');
+ assert.match(again.denial,/未确认|重放/,'a second unknown cannot start an unlimited retry chain');
+ assert.equal(f.engine.l.journal.filter(row=>row.tool===W+'do').length,2);assert.deepEqual(old,before);
+});
+test('a current spoiled-food observation cannot release an old call, request, source or still-executing discard',async()=>{
+ for(const mode of ['call','request','source','executing','future','fish']){
+  const f=await fixture({}, {now:spoiledHome});
+  oldDiscard(f,mode==='source'?{privateSource:{...source}}:mode==='executing'?{status:'executing'}:mode==='future'?{finishedAt:at+1}:mode==='fish'?{fishId:'other#2'}:{});
+  const r=await f.act('do',{id:'throw-egg',count:1,request_id:mode==='request'?'old-egg-request':'new-request'},mode==='call'?'old-egg-call':'new-call');
+  assert.match(r.denial,/未确认|重放/,mode);assert.equal(f.engine.l.journal.filter(row=>row.tool===W+'do').length,1);
+ }
+});
+test('spoiled private discard rejects fresh, merely aging, quoted, duplicate, foreign and excessive inventory evidence',async()=>{
+ const last=spoiledHome.split('\n').at(-1);
+ for(const now of [spoiledHome.replace('（坏了）','（新鲜）'),spoiledHome.replace('（坏了）','（不新鲜了）'),spoiledHome.replace(last,'> '+last),spoiledHome+'\n'+last,spoiledHome.replace('家 · 厨房','合成超市'),spoiledHome.replace('、大米 rice','、另一个鸡蛋 egg 2 个（坏了）、大米 rice')]){
+  const f=await fixture({}, {now});oldDiscard(f);await assert.rejects(()=>f.act('do',{id:'throw-egg',count:1}),/原行|完整 id/);assert.equal(f.engine.l.journal.filter(row=>row.tool===W+'do').length,1);
+ }
+ for(const args of [{id:'throw-egg-1',count:1},{id:'throw-egg',count:6},{id:'throw-egg',count:0},{id:'throw-egg',count:1.5}]){
+  const f=await fixture({}, {now:spoiledHome});await assert.rejects(()=>f.act('do',args),/原行|完整 id/);assert.equal(f.engine.l.journal.filter(row=>row.tool===W+'do').length,0);
+ }
+});
+test('the submission guard rechecks spoiled evidence after preparation against later unknown mutations',async()=>{
+ const f=await fixture({}, {now:spoiledHome});oldDiscard(f);const exec=f.exec('do',{id:'throw-egg',count:1},'new-call');
+ await f.helper.prepare(exec);const approved=f.helper.cost(exec,f.state.source);
+ f.engine.l.journal.push({id:'later-failure',tool:W+'do',args:'{"id":"cook-fixture"}',status:'failed',isError:true,result:'Error POSTing to endpoint',at,finishedAt:at,sessionId:f.agent.session.id});
+ assert.match(f.engine.guard(exec,false,true,{...source,autonomy:approved}),/未确认|现场|丢弃/);assert.equal(f.engine.l.journal.some(row=>row.id==='new-call'),false);
+});
+test('a failed newer private observation cannot revive an older spoiled scene at submission',async()=>{
+ const f=await fixture({}, {now:spoiledHome});oldDiscard(f);const exec=f.exec('do',{id:'throw-egg',count:1},'new-call');
+ await f.helper.prepare(exec);const approved=f.helper.cost(exec,f.state.source),read=f.exec('now',{},'failed-new-observation');
+ assert.equal(f.engine.guard(read,false,true,f.state.source),undefined);f.engine.result(read,{isError:true,content:[{type:'text',text:'Error POSTing to endpoint'}]});
+ assert.match(f.engine.guard(exec,false,true,{...source,autonomy:approved}),/未确认|现场|丢弃/);assert.equal(f.engine.l.journal.some(row=>row.id==='new-call'),false);
+ const refreshed=await f.act('do',{id:'throw-egg',count:1},'refreshed-call');assert.equal(refreshed.denial,undefined);assert.equal(f.trace.filter(row=>row.name===W+'now').length,2,'failed latest observation is refreshed through the normal read path');
+});
+test('an actual new owner turn can clean current spoiled stock after its own real fresh reads',()=>{
+ const f=base(),old=oldDiscard(f,{args:'{"id":"throw-egg","count":5}'}),before=structuredClone(old),owner={...source,kind:'owner'};
+ for(const [name,text]of [['now',spoiledHome],['profile','synthetic#1\n家：合成住所']]){
+  const exec=f.exec(name,{},'owner-'+name);assert.equal(f.engine.guard(exec,false,true,owner),undefined);f.engine.result(exec,{isError:false,content:[{type:'text',text}]});
+ }
+ assert.equal(f.engine.guard(f.exec('do',{id:'throw-egg',count:1},'owner-cleanup'),false,true,owner),undefined);
+ assert.deepEqual(old,before);assert.equal(f.engine.l.mutationResolutions?.length||0,0);
+});
+test('an independent normal life round can clean current spoiled stock while old and read-only rounds cannot',()=>{
+ for(const mode of ['new','old','readonly']){
+  const f=base(),old=oldDiscard(f,{round:'old-round',privateSource:undefined}),before=structuredClone(old);
+  const r=f.engine.l.round={id:mode==='old'?'old-round':'new-round',sessionId:f.agent.session.id,status:'running',revision:f.engine.l.revision,startedAt:at,readOnly:false,receipts:[],calls:0,observation:''};
+  for(const [name,text]of [['now',spoiledHome],['profile','synthetic#1\n家：合成住所']]){
+   const exec=f.exec(name,{},'life-'+name);assert.equal(f.engine.guard(exec,true,false),undefined);f.engine.result(exec,{isError:false,content:[{type:'text',text}]});
+  }
+  if(mode==='readonly')r.readOnly=true;
+  const input={tool:W+'do',arguments:'{"id":"throw-egg","count":1}',cost:0,category:'daily',evidence:spoiledHome.split('\n').at(-1)},approved=f.engine.intent(input),denied=f.engine.guard(f.exec('do',approved.arguments,'life-cleanup'),true,false);
+  if(mode==='new')assert.equal(denied,undefined);else assert.match(denied,/未确认|恢复|重放/);
+  assert.deepEqual(old,before);assert.equal(f.engine.l.mutationResolutions?.length||0,0);
+ }
+});

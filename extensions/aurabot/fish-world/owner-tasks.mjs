@@ -26,6 +26,20 @@ const isMutation=(tool,args={})=>['go','do','say','update'].some(name=>tool===WO
 const rowArguments=row=>typeof row.args==='string'?parse(row.args):row.args;
 const unknownMutation=row=>isMutation(row.tool,rowArguments(row)||{})&&(['executing','uncertain'].includes(row.status)||row.status==='failed'&&!knownWorldRejection(row));
 export const uncertainTask=(l,task)=>task.phase==='uncertain'||(l.journal||[]).some(row=>row.ownerTaskId===task.id&&unknownMutation(row));
+/** Dispose only newly observed remaining spoiled stock; this does not settle the old request. */
+function freshSpoiledDiscard(l,row,exec,{fishId,now,source,currentDiscard:p}={}){
+ const old=rowArguments(row),args=exec.arguments||{};
+ if(!p||!sameSession(p.sessionId,exec.agent?.session?.id))return false;
+ if(source?.kind==='background'){
+  const r=l.round;if(!r||r.status!=='running'||r.revision!==l.revision||r.readOnly||!r.identityConfirmed||r.id!==p.roundId||r.id===row.round||!Number.isFinite(r.startedAt)||r.startedAt<=row.finishedAt)return false;
+ }else if(!['owner','autonomy'].includes(source?.kind)||source.worldAuthorized!==true||source.evidence!=='events'||!source.sourceMessageId||!Number.isSafeInteger(source.turn)||source.turn<1||p.source?.sourceMessageId!==source.sourceMessageId||p.source?.turn!==source.turn)return false;
+ if(l.externalPending||!['failed','uncertain'].includes(row.status)||row.isError!==true||!Number.isFinite(row.finishedAt)||row.finishedAt>=p.observationStartedAt||!Number.isFinite(p.observedAt)||p.observedAt>now||now-p.observedAt>180000||row.fishId!==undefined&&row.fishId!==fishId)return false;
+ if(!old||Object.keys(old).some(key=>!['id','count','request_id'].includes(key))||!/^throw-[A-Za-z][A-Za-z0-9_-]{0,79}$/u.test(old.id||'')||old.id!==args.id||!Number.isSafeInteger(old.count??1)||(old.count??1)<1||(old.count??1)>10)return false;
+ if(exec.callId===row.id||old.request_id&&args.request_id===old.request_id||row.round&&p.roundId===row.round||row.privateSource?.sourceMessageId&&row.privateSource.sourceMessageId===source.sourceMessageId||sameSession(row.sessionId,exec.agent?.session?.id)&&Number.isSafeInteger(row.privateSource?.turn)&&source.turn<=row.privateSource.turn)return false;
+ const date=new Date(now+28800000).toISOString().slice(0,10),header=/^(\d{2}-\d{2}) 周[一二三四五六日天] ((?:[01]\d|2[0-3]):[0-5]\d) · /u.exec(p.observation||'');
+ if(!header||header[1]!==date.slice(5))return false;
+ const minute=Date.parse(date+'T'+header[2]+':00+08:00');return minute>=p.observationStartedAt-180000&&minute<=p.observedAt;
+}
 /** An unresolved operation keeps its identity even when its original purpose is paused. */
 export function unknownWorldMutationGuard(l,exec,options={}){
  const args=exec.arguments||{};if(!isMutation(exec.name,args))return;
@@ -48,7 +62,8 @@ export function unknownWorldMutationGuard(l,exec,options={}){
   if(exec.name===WORLD+'update')return equalTarget('outfit');
   return true;
  };
- if((l.journal||[]).some(row=>owned(row)&&unknownMutation(row)&&(overlaps(row)||verifiedMutationResolution(l,row,options)&&(exec.callId===row.id||rowArguments(row)?.request_id&&rowArguments(row).request_id===args.request_id))&&!resolutionAllowsNewOperation(l,row,exec,options)))return '此世界动作存在未确认变更结果；切换目的或修改请求参数不能重放，只读核对原回执后再处理';
+ const blocked=(l.journal||[]).filter(row=>owned(row)&&unknownMutation(row)&&(overlaps(row)||verifiedMutationResolution(l,row,options)&&(exec.callId===row.id||rowArguments(row)?.request_id&&rowArguments(row).request_id===args.request_id))&&!resolutionAllowsNewOperation(l,row,exec,options));
+ if(blocked.length&&!(blocked.length===1&&exec.name===WORLD+'do'&&freshSpoiledDiscard(l,blocked[0],exec,options)))return '此世界动作存在未确认变更结果；切换目的或修改请求参数不能重放，只读核对原回执后再处理';
 }
 const taskOptions=text=>new Set([...String(text||'').matchAll(/^[ \t]*·[ \t]+(task-\d+)[ \t]+\S[^\r\n]*/gm)].map(match=>match[1]));
 const fresh=(at,now)=>Number.isFinite(at)&&at>0&&at<=now&&at>=now-180000;
@@ -361,9 +376,9 @@ function finishStep(task,evidence,now){
  if(next){task.phase='pending';task.nextAt=now;}else if(fulfillment.purchaseRequired&&!fulfillment.purchaseSucceeded){task.phase='needs_definition';task.nextAt=0;task.definitionAttempts=0;task.definitionNextAt=0;task.lastCheckedAt=0;task.contractIssue={code:'required-purchase-unproved',at:now,requiresActualPurchase:true};}
  else{task.status='completed';task.phase='completed';task.completedAt=now;task.nextAt=0;}purposeFulfillment(task);
 }
-export function ownerTaskGuard(l,data,exec,background,now,source){
+export function ownerTaskGuard(l,data,exec,background,now,source,currentDiscard){
  // Task progress is advisory. Only an unresolved operation can deny its own replay.
- return unknownWorldMutationGuard(l,exec,{fishId:data?.fishId,now,source:background?{kind:'background'}:source});
+ return unknownWorldMutationGuard(l,exec,{fishId:data?.fishId,now,source:background?{kind:'background'}:source,currentDiscard});
 }
 export function noteOwnerTaskResult(l,data,entry,now){
  const task=(l.ownerTasks||[]).find(t=>t.id===entry.ownerTaskId&&open(t)&&sameScope(l,t));if(!task)return;

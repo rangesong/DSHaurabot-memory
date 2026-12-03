@@ -2,7 +2,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {worldToolName} from './owner-tasks.mjs';
 import {sameSession} from './session-identity.mjs';
 import {parseWorldNowActivity} from './plan-activity.mjs';
-import {purchaseQuote} from './tool-output.mjs';
+import {purchaseQuote,knownWorldRejection} from './tool-output.mjs';
 const PREFIX='mcp__fish-world__world_';
 const origins=new WeakMap(),running=new WeakMap(),guardRejections=new WeakMap(),NOT_SUBMITTED=Symbol('local-guard-not-submitted');
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])):value;
@@ -58,7 +58,10 @@ function current(engine,exec,roundId,{reuse=false}={}){
 function proof(engine,round,tool,id){
  const receipt=round.receipts.find(x=>x.tool===tool&&(!id||x.id===id)&&!x.isError);
  if(!receipt)return null;
- const journal=engine.l.journal.find(x=>x.id===receipt.id&&x.round===round.id&&x.tool===tool&&x.status==='confirmed');
+ const source=round.privateSource,who=source?engine.identity():null;
+ const journal=engine.l.journal.find(x=>x.id===receipt.id&&x.tool===tool&&x.status==='confirmed'&&(source?
+  round.id==='private:'+source.sourceMessageId&&sameSession(x.sessionId,round.sessionId)&&x.privateSource?.sourceMessageId===source.sourceMessageId&&x.privateSource?.turn===source.turn&&x.owner===who.owner&&x.persona===who.persona&&x.fishId===engine.bridge.data.fishId:
+  x.round===round.id));
  return journal?{receipt,journal}:null;
 }
 export function isExactFishIdentity(text,fishId){
@@ -72,19 +75,27 @@ function identityProof(engine,round){
  }
  return null;
 }
-function latestObservation(engine){
- const round=engine.l.round,receipt=round.receipts.findLast(r=>r.tool===PREFIX+'now'&&!r.isError);
+function latestObservation(engine,round=engine.l.round){
+ const receipt=round.receipts.findLast(r=>r.tool===PREFIX+'now'&&!r.isError);
  return receipt&&proof(engine,round,PREFIX+'now',receipt.id)?receipt:null;
 }
+/** A read-only private view over original receipts; journal round IDs stay untouched. */
+export function privateObservationRound(engine,sessionId,source){
+ if(!['owner','autonomy'].includes(source?.kind)||source.worldAuthorized!==true||source.evidence!=='events'||!source.sourceMessageId||!Number.isSafeInteger(source.turn)||source.turn<1)return null;
+ const who=engine.identity(),now=engine.clock(),owned=engine.l.journal.filter(row=>sameSession(row.sessionId,sessionId)&&row.privateSource?.sourceMessageId===source.sourceMessageId&&row.privateSource?.turn===source.turn&&row.owner===who.owner&&row.persona===who.persona&&row.fishId===engine.bridge.data.fishId),rows=owned.filter(row=>row.status==='confirmed'&&!row.isError&&Number.isFinite(row.at)&&Number.isFinite(row.finishedAt)&&row.finishedAt>=row.at&&row.finishedAt<=now&&now-row.finishedAt<=180000);
+ const lastMutation=rows.findLastIndex(row=>isMutation(row.tool,parse(row.args)||{})),observation=rows.findLast((row,index)=>row.tool===PREFIX+'now'&&index>lastMutation),self=rows.findLast(row=>row.tool===PREFIX+'profile'&&!parse(row.args)?.fish&&isExactFishIdentity(row.result,engine.bridge.data.fishId));
+ if(!observation||!self||owned.findLast(row=>row.tool===PREFIX+'now')!==observation)return null;
+ return {id:'private:'+source.sourceMessageId,status:'running',sessionId,revision:engine.l.revision,startedAt:observation.at,privateSource:{...source},observation:observation.result,observationId:observation.id,identityConfirmed:true,receipts:rows.map(row=>({id:row.id,tool:row.tool,text:row.result,isError:false})),calls:0};
+}
 /** A declared home protocol, not permission to invent arbitrary action IDs. */
-export function proveCurrentSpoiledDiscard(engine,args){
- const l=engine?.l,r=l?.round,now=engine?.clock?.(),suffix=/^throw-([A-Za-z][A-Za-z0-9_-]{0,79})$/u.exec(args?.id||'')?.[1];
+export function proveCurrentSpoiledDiscard(engine,args,{round=engine?.l?.round}={}){
+ const l=engine?.l,r=round,now=engine?.clock?.(),suffix=/^throw-([A-Za-z][A-Za-z0-9_-]{0,79})$/u.exec(args?.id||'')?.[1];
  if(!r||r.status!=='running'||r.revision!==l.revision||!Number.isFinite(r.startedAt)||!suffix||Object.keys(args).some(key=>!['id','count','request_id'].includes(key))||args.count!==undefined&&(!Number.isSafeInteger(args.count)||args.count<1||args.count>10))return null;
  const who=engine.identity?.();if(l.owner&&l.owner!==who?.owner||l.persona&&l.persona!==who?.persona)return null;
- const receipt=latestObservation(engine),p=receipt&&proof(engine,r,PREFIX+'now',receipt.id),j=p?.journal;
+ const receipt=latestObservation(engine,r),p=receipt&&proof(engine,r,PREFIX+'now',receipt.id),j=p?.journal;
  if(!j||j.isError||!sameSession(j.sessionId,r.sessionId)||j.result!==receipt.text||r.observation!==receipt.text||r.observationId&&r.observationId!==receipt.id||!Number.isFinite(now)||!Number.isFinite(j.at)||!Number.isFinite(j.finishedAt)||j.at<r.startedAt||j.finishedAt<j.at||j.finishedAt>now||now-j.finishedAt>180000)return null;
  const after=l.journal.slice(l.journal.indexOf(j)+1);
- if(after.some(row=>row.tool?.startsWith(PREFIX)&&(['executing','uncertain'].includes(row.status)||row.status==='confirmed'&&isMutation(row.tool,parse(row.args)||{}))))return null;
+ if(after.some(row=>row.tool?.startsWith(PREFIX)&&(['executing','uncertain'].includes(row.status)||isMutation(row.tool,parse(row.args)||{})&&(row.status==='confirmed'||row.status==='failed'&&!knownWorldRejection(row)))))return null;
  const lines=receipt.text.split(/\r?\n/),home=lines.map((line,index)=>/^你在[：:]家(?: · |$)/u.test(line)?index:-1).filter(index=>index>=0);
  if(home.length!==1||home[0]>3)return null;
  const templates=lines.filter(line=>/^你的家(?:（[^（）\r\n]{1,200}）)?\s*· 不要的东西 world_do 填 throw- 加 id 扔掉，count 是扔几件(?: · 摆着的换房间填 put- 加它的 home- 编号，name 填房间)?[。]?$/u.test(line));
@@ -106,7 +117,7 @@ export function proveCurrentSpoiledDiscard(engine,args){
   for(let i=0;i<tail.length;i++){if(tail[i]===first)depth++;else if(tail[i]===end&&!--depth){stop=i;break;}}
   if(stop<0)return null;if(tail.slice(1,stop)==='坏了')spoiled=true;tail=tail.slice(stop+1).trim();
  }
- return spoiled?{evidence:inventories[0],observationId:receipt.id,templateLine:templates[0]}:null;
+ return spoiled?{evidence:inventories[0],observationId:receipt.id,templateLine:templates[0],observationStartedAt:j.at,observedAt:j.finishedAt,observation:receipt.text,sessionId:r.sessionId,roundId:r.id,source:r.privateSource}:null;
 }
 function homeRoomOptions(text){
  const lines=text.split(/\r?\n/),where=lines.findIndex(line=>/^你在[：:]家(?: · |$)/u.test(line));

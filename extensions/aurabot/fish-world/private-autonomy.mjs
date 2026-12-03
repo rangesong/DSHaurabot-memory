@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {WORLD,mutating} from './life.mjs';
-import {isExactFishIdentity} from './action-sequence.mjs';
+import {isExactFishIdentity,privateObservationRound,proveCurrentSpoiledDiscard} from './action-sequence.mjs';
 import {purchaseQuote} from './tool-output.mjs';
 import {sameSession} from './session-identity.mjs';
 const W=WORLD+'world_';
@@ -34,18 +34,21 @@ export function createPrivateAutonomy({getEngine,tools,getContext}){
  function reads(engine,exec,source){
   const rows=engine.l.journal.filter(row=>eligible(engine,exec,source,row));
   const lastMutation=rows.findLastIndex(row=>mutating(row.tool,parse(row.args)||{}));
-  const now=rows.findLast((row,index)=>row.tool===W+'now'&&index>lastMutation),profile=rows.findLast(row=>row.tool===W+'profile'&&!parse(row.args)?.fish&&isExactFishIdentity(row.result,engine.bridge.data.fishId));
+  let now=rows.findLast((row,index)=>row.tool===W+'now'&&index>lastMutation);const profile=rows.findLast(row=>row.tool===W+'profile'&&!parse(row.args)?.fish&&isExactFishIdentity(row.result,engine.bridge.data.fishId));
+  if(exec.name===W+'do'&&/^throw-/.test(exec.arguments?.id||'')&&now!==engine.l.journal.findLast(row=>row.tool===W+'now'&&sameSession(row.sessionId,exec.agent.session.id)&&row.privateSource?.sourceMessageId===source.sourceMessageId&&row.privateSource?.turn===source.turn))now=null;
   return {rows,now,profile};
  }
  function quote(engine,exec,source,proof){
   const args=exec.arguments||{},text=proof.now?.result||'',rows=proof.rows,lines=text.split(/\r?\n/);let evidence=lines[0]||'',cost=0;
+  const round=exec.name===W+'do'&&/^throw-/.test(args.id||'')?privateObservationRound(engine,exec.agent.session.id,source):{id:'private:'+source.sourceMessageId,status:'running',observation:text,identityConfirmed:true,receipts:rows.map(row=>({id:row.id,tool:row.tool,text:row.result,isError:false})),calls:0};
   const action=JSON.stringify(args),category=/stock|trade|股票|证券|买入|卖出/i.test(action)?'stocks':args.give||args.treat||args.price||/gift|赠礼|送礼|赠送/i.test(action)?'gift':exec.name===W+'say'||exec.name===W+'friends'?'social':'daily';
   if(exec.name===W+'do'){
    const purchase=purchaseQuote(text,args);if(purchase.status==='unresolved')throw Error('当前商品价格不唯一，请核对现场购买选项');
    if(purchase.status==='quoted'){cost=purchase.expectedCost;evidence=purchase.evidence;}
    else {
     const candidates=[...new Set(lines.filter(line=>line.length<=2000&&!/^\s*>|^—— /u.test(line)&&token(line,args.id)))];
-    if(candidates.length!==1)throw Error('当前现场没有唯一对应的动作原行，请刷新完整现场');evidence=candidates[0];
+    const discard=candidates.length!==1&&round?proveCurrentSpoiledDiscard(engine,args,{round}):null;
+    if(candidates.length!==1&&!discard)throw Error('当前现场没有唯一对应的动作原行，请刷新完整现场');evidence=discard?.evidence||candidates[0];
     const prices=[...evidence.matchAll(/(\d+(?:\.\d+)?)\s*贝/gu)].map(match=>Number(match[1]));
     if(prices.length>1)throw Error('当前动作费用不唯一，请核对现场价格');
     if(prices.length&&!/报酬|工资|奖励|赚|收入|扣/u.test(evidence))cost=prices[0]*(args.count??1);
@@ -57,9 +60,8 @@ export function createPrivateAutonomy({getEngine,tools,getContext}){
    evidence=selected[0];const prices=[...evidence.matchAll(/(\d+(?:\.\d+)?)\s*贝/gu)].map(match=>Number(match[1]));if(prices.length!==1)throw Error('当前付费路线没有唯一原票价');cost=prices[0];
   }
   if(args.price!==undefined){const price=Number(args.price);if(!Number.isFinite(price)||price<0)throw Error('自主交易价格无效');cost=Math.max(cost,price);}
-  const receipts=rows.map(row=>({id:row.id,tool:row.tool,text:row.result,isError:false}));
   // Validation uses an isolated view of real receipts, never a fabricated live round.
-  engine.intent({tool:exec.name,arguments:JSON.stringify(args),category,cost,evidence},{round:{id:'private:'+source.sourceMessageId,status:'running',observation:text,identityConfirmed:true,receipts,calls:0},commit:false});
+  engine.intent({tool:exec.name,arguments:JSON.stringify(args),category,cost,evidence},{round,commit:false});
   return {cost,category,evidence};
  }
  function makePermit(engine,exec,source,approval){return {...approval,callId:exec.callId,argsFingerprint:fingerprint(exec),sessionId:exec.agent.session.id,sourceMessageId:source.sourceMessageId,turn:source.turn,fishId:engine.bridge.data.fishId,...engine.identity(),at:engine.clock()};}
