@@ -15,6 +15,7 @@ import {recoverSessionAliasFailures} from './journey-recovery.mjs';
 import {nativeOwnerPurposeSource,captureNativeOwnerPurpose,attachConfirmedOwnerPurpose} from './owner-purpose.mjs';
 import {purchaseQuote} from './tool-output.mjs';
 import {reconcileMutationResolutions} from './mutation-resolution.mjs';
+import {taskTimeScope} from './temporal.mjs';
 
 export const WORLD='mcp__fish-world__';
 export const worldNames=['now','history','find','profile','go','do','say','friends','update','guide'].map(n=>WORLD+'world_'+n);
@@ -24,6 +25,26 @@ const textOf=r=>(r?.content||[]).filter(x=>x.type==='text').map(x=>x.text).join(
 const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
 const fingerprint=(name,args)=>JSON.stringify([name,canonical(args)]);
 const failureBackoffMs=[5,15,30,60].map(minutes=>minutes*60000);
+const maintenanceMemoMs=30000,rejectedPreflightMs=30000;
+// This is only a computation deadline. It never changes task scheduling,
+// admission, quotas, or the durable backoff clock.
+function nextMaintenanceAt(l,data,now){
+  let next=Math.min(now+maintenanceMemoMs,(Math.floor((now+28800000)/86400000)+1)*86400000-28800000);
+  const seen=new WeakSet(),visit=value=>{
+    if(typeof value==='number'){if(Number.isFinite(value)&&value>now)next=Math.min(next,value);return;}
+    if(typeof value==='string'){
+      if(value.length>=10&&value.length<=40&&/^20\d\d-\d\d-\d\d(?:$|[T ])/.test(value)){const at=Date.parse(value);if(at>now)next=Math.min(next,at);}return;
+    }
+    if(!value||typeof value!=='object'||seen.has(value))return;
+    seen.add(value);for(const field of Object.values(value))visit(field);
+  };
+  visit(l);visit(data);
+  for(const row of l.costs?.records||[])if(row.status==='pending'&&Number.isFinite(row.at)&&row.at+30000>now)next=Math.min(next,row.at+30000);
+  for(const at of Object.values(data.at||{}))if(Number.isFinite(at)&&at+180001>now)next=Math.min(next,at+180001);
+  for(const task of [...(l.ownerTasks||[]),...(l.ownerInstructions||[]).map(row=>({instruction:row.text,source:{at:row.at}}))])visit(taskTimeScope(task));
+  for(const row of l.journal||[]){const at=row.finishedAt??row.at;if(Number.isFinite(at)&&at+86400001>now)next=Math.min(next,at+86400001);}
+  return next;
+}
 const localFaultReason='系统故障与恢复核对仅保留本地记录，不向 QQ 分享';
 const shareTtlMs=30*60000;
 const sharingOffReason='分享关闭期间的生活消息仅保留本地，不补发';
@@ -88,7 +109,7 @@ function restoreIdlePreparationDeadline(l,cfg,now){
 export class LifeEngine {
   constructor({bridge,host,settings=()=>({}),authorized=()=>true,identity=()=>({}),clock=Date.now}){
     Object.assign(this,{bridge,host,settings,authorized,identity,clock});this.closed=false;this.lock=null;this.agent=null;this.deliveryBusy=false;this.alertVisits=new Map();
-    this.ownerPromptTokens=new WeakMap();
+    this.ownerPromptTokens=new WeakMap();this.maintenanceMemo=null;this.rejectedPreflight=null;
     this.change(l=>{
       for(const p of l.plans){p.nextAt=timestamp(p.nextAt);p.trigger=/到|抵达/.test(p.trigger)?'arrive':/结束|完成/.test(p.trigger)?'done':p.trigger;}
       reconcileMutationResolutions(l,{fishId:this.bridge.data.fishId,now:this.clock()});
@@ -108,6 +129,27 @@ export class LifeEngine {
   get cfg(){return {...defaults,...this.settings(),...this.l.controls};}
   change(fn){return this.bridge.change(d=>fn(d.life,d));}
   changeFields(fields,fn){return typeof this.bridge.changeLife==='function'?this.bridge.changeLife(fields,fn):this.change(fn);}
+  maintain(now,c=this.cfg){
+    const version=this.bridge.businessVersion;let settings;
+    try{settings=JSON.stringify([c,this.identity()]);}catch{}
+    const valid=Number.isSafeInteger(version)&&version>=0&&typeof settings==='string',memo=this.maintenanceMemo;
+    if(valid&&memo&&memo.data===this.bridge.data&&memo.life===this.l&&memo.version===version&&memo.settings===settings&&now>=memo.at&&now<memo.until)return;
+    this.change((life,data)=>{normalizePlanTriggers(life,{now});reconcileOwnerTasks(life,data,now);advancePlans(life,data,now);advanceOwnerTasks(life,data,now);observeSatisfiedEvents(life);closeOldAlerts(life,now);settleMissingUsage(life,now);});
+    const after=this.bridge.businessVersion;let until;
+    // Deadline discovery is optional. A malformed inactive legacy record must
+    // not turn successful maintenance into a new scheduler failure.
+    if(valid&&Number.isSafeInteger(after))try{until=nextMaintenanceAt(this.l,this.bridge.data,now);}catch{}
+    this.maintenanceMemo=Number.isFinite(until)?{data:this.bridge.data,life:this.l,version:after,settings,at:now,until}:null;
+  }
+  preflightKey(task,group){
+    const version=this.bridge.businessVersion;
+    if(!Number.isSafeInteger(version)||version<0||typeof this.host.preflightVersion!=='function')return null;
+    try{
+      const external=this.host.preflightVersion();if(typeof external!=='string'||!external)return null;
+      const candidate={...task};if(candidate.kind==='plan-definition')delete candidate.t;
+      return JSON.stringify([version,this.identity(),this.cfg,candidate,group,this.l.sessionId,this.l.contextWindow?.key,external]);
+    }catch{return null;}
+  }
   syncSharingPolicy(now=this.clock()){
     const settingsSharing=!!({...defaults,...this.settings()}.sharing),p=this.l.sharingPolicy;
     const settingsChanged=validSharingPolicy(p)&&typeof p.settingsSharing==='boolean'&&p.settingsSharing!==settingsSharing;
@@ -190,11 +232,12 @@ export class LifeEngine {
     try{return await this.tickOnce();}finally{this.ticking=false;}
   }
   async tickOnce(){
-    if(this.closed||this.bridge.fatal||this.maintenanceBusy)return;
+    if(this.closed||this.bridge.fatal||this.maintenanceBusy){this.rejectedPreflight=null;return;}
     const id=this.identity(),l=this.l,now=effectiveNow(l,this.clock());
     this.syncSharingPolicy(now);
     const c=this.cfg;
     if(l.owner&&l.owner!==id.owner||l.persona&&l.persona!==id.persona){
+      this.rejectedPreflight=null;
       this.blocked('主人或人格已改变，请重新核对身份后恢复');
       if(l.round){this.change(x=>{x.round.status='stopping';});await this.host.cancel(l.round.sessionId);}return;
     }
@@ -221,10 +264,10 @@ export class LifeEngine {
       }
       return;
     }
-    if(!this.authorized()||c.stopped)return this.blocked('自动流程已停止');
-    if(!this.bridge.identityReady||now-(this.bridge.data.at.state||0)>180000)return this.blocked('等待有效世界身份和现状');
+    if(!this.authorized()||c.stopped){this.rejectedPreflight=null;return this.blocked('自动流程已停止');}
+    if(!this.bridge.identityReady||now-(this.bridge.data.at.state||0)>180000){this.rejectedPreflight=null;return this.blocked('等待有效世界身份和现状');}
     if(!this.deliveryBusy)void this.deliver().catch(()=>{});
-    if(!c.autonomy||c.observeOnly)return this.blocked(c.observeOnly?'只观察模式':'自动行动已暂停');
+    if(!c.autonomy||c.observeOnly){this.rejectedPreflight=null;return this.blocked(c.observeOnly?'只观察模式':'自动行动已暂停');}
     if(now<l.backoffUntil)return;
     if(this.lock)return this.blocked('QQ 世界工具正在执行');
     if(this.deliveryBusy)return this.blocked('等待当前投递流程收尾');
@@ -232,7 +275,7 @@ export class LifeEngine {
       if(!await this.host.idle(l.sessionId))return this.blocked('恢复核对等待旧 Agent 与维护任务停止');
       if(!this.lock&&!l.externalPending)this.change(x=>{for(const j of x.journal)if(j.status==='executing'&&j.sessionId===x.sessionId){j.originalExecutionStatus='executing';j.status='uncertain';j.stopConfirmedAt=now;}});
     }
-    this.change((life,data)=>{normalizePlanTriggers(life,{now});reconcileOwnerTasks(life,data,now);advancePlans(life,data,now);advanceOwnerTasks(life,data,now);observeSatisfiedEvents(life);closeOldAlerts(life,now);settleMissingUsage(life,now);});
+    this.maintain(now,c);
     const choices=candidates(this.l,this.bridge.data,c,now);let chosen,decision,firstBlocked;
     for(const task of choices){
       if(task.ownerTaskId&&this.host.ready){const mission=this.l.ownerTasks.find(t=>t.id===task.ownerTaskId),source=mission?.currentSessionId||mission?.source?.sessionId;if(source&&!await this.host.ready(source)){firstBlocked??={reason:'等待主人当前世界回合收尾'};break;}}
@@ -246,6 +289,12 @@ export class LifeEngine {
     }
     const rawGroup=chosen.group?.length?chosen.group:[chosen];
     const group=(chosen.kind==='recovery'?[chosen,...(chosen.group||[])]:rawGroup).slice(0,8);
+    const inputKey=chosen.kind==='recovery'?null:this.preflightKey(chosen,group),cached=this.rejectedPreflight;
+    if(inputKey&&cached&&cached.data===this.bridge.data&&cached.life===this.l&&cached.key===inputKey&&now>=cached.at&&now<cached.until){
+      const denied=admission(this.l,chosen,c,{now,costSummary:costSummary(this.l,now),estimate:cached.estimate});
+      if(!denied.allowed){this.blocked(denied.reason);this.admission({reason:denied.reason,nextAllowedAt:denied.nextAllowedAt||0,estimate:cached.estimate});return;}
+    }
+    this.rejectedPreflight=null;
     const planIds=[...new Set([chosen.planId,...group.flatMap(q=>q.relatedPlanIds||[])].filter(Boolean))].filter(id=>this.l.plans.some(p=>p.id===id)).slice(0,12);
     const round={id:randomUUID(),sessionId:'',kind:chosen.kind,bucket:chosen.bucket,priority:chosen.priority,
       events:group.map(e=>e.id),sourceEventIds:[...new Set([...group.filter(e=>this.l.queue.some(q=>q.id===e.id)).map(e=>e.id),...(chosen.sourceEventIds||[])])],
@@ -254,12 +303,22 @@ export class LifeEngine {
       startedAt:decision.now,status:'running',revision:this.l.revision,calls:0,receipts:[],observation:'',intent:null,report:null,readOnly:chosen.kind==='recovery',
       definitionOnly:chosen.definitionOnly===true,planningOnly:chosen.planningOnly===true,availabilityOnly:chosen.readOnly===true&&chosen.kind!=='recovery'};
     const prompt=this.prompt(group,round);
+    // recall() is synchronous and may write its own receipt. Capture its token
+    // now, then reject an async preparation result if any input changed later.
+    const recalledKey=inputKey?this.preflightKey(chosen,group):null;
+    const preparationVersion=this.bridge.businessVersion;
     let prepared;
     try{prepared=this.host.prepare?await this.host.prepare(prompt,round):{prompt,estimate:{roundPromptTokens:estimateTokens(prompt),requestTokens:estimateTokens(prompt)+16000,scope:'module-plus-unknown-wrapper-reserve'}};}
     catch(error){this.blocked('启动预检受阻：'+clean(error.message));return;}
     if(this.closed||this.lock||this.l.round||this.l.externalPending||this.l.revision!==round.revision)return;
     const check=admission(this.l,chosen,c,{now:this.clock(),estimate:prepared.estimate,costSummary:costSummary(this.l,this.clock())});
-    if(!check.allowed){this.blocked(check.reason);this.admission({reason:check.reason,nextAllowedAt:check.nextAllowedAt||0,estimate:prepared.estimate});return;}
+    if(!check.allowed){
+      const stable=recalledKey&&this.bridge.businessVersion===preparationVersion&&this.preflightKey(chosen,group)===recalledKey;
+      const oversized=prepared.estimate?.roundPromptTokens>c.roundPromptEstimatedTokenLimit||prepared.estimate?.requestTokens>c.requestAdmissionEstimatedTokenLimit;
+      const at=this.clock(),until=Math.min(at+rejectedPreflightMs,this.maintenanceMemo?.until??at);
+      if(stable&&oversized&&until>at&&!prepared.estimate?.held&&['本轮新增提示超过估算体积门槛','启动前完整请求估算超过目标上限'].includes(check.reason))this.rejectedPreflight={data:this.bridge.data,life:this.l,key:recalledKey,estimate:structuredClone(prepared.estimate),at,until};
+      this.blocked(check.reason);this.admission({reason:check.reason,nextAllowedAt:check.nextAllowedAt||0,estimate:prepared.estimate});return;
+    }
     this.change(l=>{
       const reservation=reserveRound(l,chosen,c,{now:this.clock(),roundId:round.id,estimate:prepared.estimate,costSummary:costSummary(l,this.clock())});
       round.startedAt=reservation.allowed.now;round.windowId=prepared.windowKey||l.contextWindow?.key||null;round.estimate=prepared.estimate;

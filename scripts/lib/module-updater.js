@@ -14,11 +14,13 @@ export async function updateAurabotModule({root,data,apply=false,client,archive=
   const cloud=await archive(target,{client,tagPrefix:policy.tag_prefix,verificationRoot:path.join(root,'runtime-data/archive-verification')});
   if(!cloud.public_download_verified||!cloud.code_restoration_verified||cloud.tree_sha256!==old.tree_sha256)throw Error('Current code has no matching verified cloud recovery copy');
   if(validateHost)await validateHost();
+  if(snapshotCode(target).tree_sha256!==old.tree_sha256)throw Error('Installed code changed after cloud verification; no code replaced');
   const modulesData=path.join(data,'modules-data'),owner=path.join(modulesData,'thinkstar-memory'),tempRoot=path.join(owner,'update-staging');
   for(const dir of [modulesData,owner,tempRoot]){if(!fs.existsSync(dir))fs.mkdirSync(dir);checked(dir);}
   if(path.dirname(tempRoot)!==owner)throw Error('Unexpected staging location');const id=randomUUID(),stage=path.join(tempRoot,'stage-'+id),previous=path.join(tempRoot,'rollback-'+old.version+'-before-'+next.version+'-'+id);
   if(fs.existsSync(stage)||fs.existsSync(previous))throw Error('Update staging already exists');
   fs.cpSync(source,stage,{recursive:true});if(snapshotCode(stage).tree_sha256!==next.tree_sha256)throw Error('New staged code changed');
+  if(snapshotCode(target).tree_sha256!==old.tree_sha256)throw Error('Installed code changed before replacement; no code replaced; candidate retained at '+stage);
   fs.renameSync(target,previous);
   try{fs.renameSync(stage,target);if(snapshotCode(target).tree_sha256!==next.tree_sha256)throw Error('Installed code failed verification');}
   catch(error){if(fs.existsSync(target))fs.renameSync(target,stage);fs.renameSync(previous,target);throw error;}

@@ -48,6 +48,8 @@ export class FishBridge {
   constructor({file,credential,fetcher=fetch,clock=Date.now,changed=()=>{},persist=writeRuntimeJsonSync}) {
     this.file=file;this.credential=credential;this.fetcher=fetcher;this.clock=clock;this.changed=changed;
     this.persist=persist;this.saveError=null;
+    // Ephemeral commit versions, never part of the durable business ledger.
+    this.businessVersion=0;this.commitVersion=0;
     this.data=empty();this.flights=new Map();this.next={};this.failures={};this.active=true;
     this.abort=new AbortController();
     this.fatal='';this.identityReady=false;
@@ -67,13 +69,15 @@ export class FishBridge {
     if(this.data.keyId!==id){this.data.keyId=id;this.identityReady=false;this.next={};this.failures={};}
     return key;
   }
-  save() {
+  save({derivedOnly=false}={}) {
     if(!this.active)return;
     if(this.migrationRequired)throw Error('旧账本需要显式迁移；当前只读门禁禁止写入');
     if(this.fatal)throw Error(this.fatal);
     try{this.persist(this.file,this.data);}
     catch(error){this.saveError=persistenceFailure(error);this.fatal='状态无法持久保存，自动流程已停止。';throw new Error(this.fatal,{cause:persistenceCause(error)});}
     this.saveError=null;
+    this.commitVersion=this.commitVersion<Number.MAX_SAFE_INTEGER?this.commitVersion+1:NaN;
+    if(!derivedOnly)this.businessVersion=this.businessVersion<Number.MAX_SAFE_INTEGER?this.businessVersion+1:NaN;
     this.changed();
   }
   change(fn){if(this.fatal)throw Error(this.fatal);const prior=structuredClone(this.data);try{const value=fn(this.data);if(!jsonDataUnchanged(prior,this.data)&&JSON.stringify(prior)!==JSON.stringify(this.data))this.save();return value;}catch(e){this.data=prior;throw e;}}
@@ -92,7 +96,8 @@ export class FishBridge {
       if(JSON.stringify(draft)===before)return value;
       if(this.data.life!==life)throw Error('局部生活事务期间账本已改变');
       for(const key of fields){if(Object.hasOwn(draft,key))life[key]=draft[key];else delete life[key];}
-      committed=true;this.save();return value;
+      const derivedOnly=fields.every(key=>key!=='contextWindow'||JSON.stringify(prior.find(row=>row.key===key)?.value&&{...prior.find(row=>row.key===key).value,packet:null})===JSON.stringify(draft[key]&&{...draft[key],packet:null}));
+      committed=true;this.save({derivedOnly});return value;
     }catch(error){if(committed)for(const {key,present,value}of prior){if(present)life[key]=value;else delete life[key];}throw error;}
   }
   async pull(kind) {

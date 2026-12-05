@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { digest } from '../../../../core/v5-store.js';
+import { OwnerLatencyObservation } from './owner-latency-observation.js';
 
 const number=value=>Number.isFinite(value)&&value>=0?value:null;
 const sameRoute=(a,b)=>!!a?.provider&&a.provider===b?.provider&&a.model===b?.model;
@@ -18,6 +19,7 @@ export class HostContextMonitor {
     Object.assign(this,{api,active,load,save,valid,onCompletion,clock});
     this.pending=new Map();this.isolatedSessions=new Map();this.windowEvidence=new Map();this.connected=false;this.closed=false;
     this.summary={requests:0,completed:0,failed:0,last:null};
+    this.latency=new OwnerLatencyObservation(api,{clock});
   }
   service(name){try{return this.api.dsh?.get?.(name)??this.api.dsh?.[name];}catch{return null;}}
   sessionCandidates(id){if(typeof id!=='string'||!id)return [];return [id,id.startsWith('session-')?id.slice(8):'session-'+id];}
@@ -31,6 +33,7 @@ export class HostContextMonitor {
   isolatedCap(id){return this.isolatedSessions.get(this.session(id)?.id??id)?.cap;}
   releaseIsolated(id){this.isolatedSessions.delete(id);this.pending.delete(id);}
   start(){
+    this.latency.start();
     try{
       if(typeof this.api.dsh?.on==='function'){
         this.off=this.api.dsh.on('llm/stream',(request,next)=>this.observe(request,next));
@@ -38,8 +41,8 @@ export class HostContextMonitor {
       }
     }catch{this.connected=false;}
   }
-  stop(){this.closed=true;try{this.off?.();}finally{this.pending.clear();this.isolatedSessions.clear();this.windowEvidence.clear();this.connected=false;}}
-  status(){return {request_observer:this.connected,session_meter:typeof this.service('tokenMeter')?.measure==='function',...this.summary};}
+  stop(){this.closed=true;this.latency.stop();try{this.off?.();}finally{this.pending.clear();this.isolatedSessions.clear();this.windowEvidence.clear();this.connected=false;}}
+  status(){return {request_observer:this.connected,session_meter:typeof this.service('tokenMeter')?.measure==='function',...this.summary,latency_observation:this.latency.status()};}
   compressedInputEvidence(sessionId,session,selection){
     try{
       const config=this.api.config?.(),owner=String(config?.ownerQQ??''),governance=config?.ext?.['history-vault'];
@@ -107,6 +110,7 @@ export class HostContextMonitor {
     const binding=inputContext?.protocol==='aurabot-input-context/v1'&&typeof inputContext.inputId==='string'&&inputContext.inputId&&inputContext.packetId===row.id&&inputContext.sectionName===`aurabot-input-context:${inputContext.inputId}:${row.id}`&&inputContext.textHash===digest(text)?inputContext:null;
     // An invalid requested native binding must never silently become body matching.
     if(inputContext&&!binding)return;
+    this.latency.prepared({sessionId,inputContext:binding,text});
     const rows=this.pending.get(sessionId);rows.set(row.id,{id:row.id,scope:row.scope,chatId,text,at:now,fingerprint:packetFingerprint(row),referenceVersions:referenceVersions.map(ref=>({...ref})),...(binding?{messageId:binding.inputId,inputContext:{...binding}}:{})});
     while(rows.size>8)rows.delete(rows.keys().next().value);
     while(this.pending.size>32)this.pending.delete(this.pending.keys().next().value);
@@ -128,6 +132,8 @@ export class HostContextMonitor {
   }
   observe(request,next){
     if(this.closed||!this.active())return next();
+    let latency=null;try{latency=this.latency.begin(request);}catch{}
+    const dispatch=()=>this.latency.dispatch(latency,next);
     let attempts=[];
     try{
       const rows=this.pending.get(request?.sessionId);
@@ -159,13 +165,13 @@ export class HostContextMonitor {
         }
       }
     }catch{attempts=[];} // Observation must not break the host's request.
-    if(!attempts.length)return next();
+    if(!attempts.length)return dispatch();
     this.summary.requests++;this.summary.last={at:this.clock(),stage:'observed_at_dsh_llm_boundary',completion:'pending'};
     let stream;
-    try{stream=next();}catch(error){this.settle(attempts,'dispatch_threw',null);throw error;}
-    return this.wrap(stream,attempts);
+    try{stream=dispatch();}catch(error){this.settle(attempts,'dispatch_threw',null,'',latency);throw error;}
+    return this.wrap(stream,attempts,latency);
   }
-  async *wrap(stream,attempts){
+  async *wrap(stream,attempts,latency=null){
     let completion='interrupted',usage=null;const blocks=new Map();
     try{
       for await(const chunk of await stream){
@@ -181,9 +187,9 @@ export class HostContextMonitor {
         yield chunk;
       }
     }catch(error){completion='stream_threw';throw error;}
-    finally{this.settle(attempts,completion,usage,[...blocks.entries()].sort((a,b)=>a[0]-b[0]).map(([,text])=>text).join('\n'));}
+    finally{this.settle(attempts,completion,usage,[...blocks.entries()].sort((a,b)=>a[0]-b[0]).map(([,text])=>text).join('\n'),latency);}
   }
-  settle(attempts,completion,usage,text=''){
+  settle(attempts,completion,usage,text='',latency=null){
     if(this.closed)return;
     try{
       for(const {prepared,receipt}of attempts){
@@ -196,6 +202,7 @@ export class HostContextMonitor {
       }
       if(completion==='completed')this.summary.completed++;else this.summary.failed++;
       this.summary.last={at:this.clock(),stage:'observed_at_dsh_llm_boundary',completion,usage};
+      this.latency.receiptSettled(latency,completion,attempts.length);
     }catch{} // Privacy erasure or unload can invalidate an in-flight observation.
   }
 }

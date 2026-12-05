@@ -41,6 +41,15 @@ async function fixture(t,{dsh,readMethods={},nativeInputContext=true}={}){
 const message=(id,text,extra={})=>({kind:'private',chatId:'private:100',userId:'100',groupId:'',messageId:String(id),nickname:'合成主人',text,raw:{time:1794567000},...extra});
 const chat={kind:'private',chatId:'private:100',userId:'100'};
 
+test('storage runtime diagnostics report actual capabilities without changing memory generation',async t=>{
+  const f=await fixture(t),before=f.module.recallGeneration(),diagnostic=f.module.status().storage_runtime;
+  assert.deepEqual(Object.keys(diagnostic).sort(),['node_version','recall_generation_available','sqlite_transaction_state_supported']);
+  assert.equal(diagnostic.node_version,process.versions.node);
+  assert.equal(diagnostic.sqlite_transaction_state_supported,true);
+  assert.equal(diagnostic.recall_generation_available,true);
+  assert.equal(f.module.recallGeneration(),before);
+});
+
 test('owner context is contributed under its exact input while genuine owner text stays unchanged',async t=>{
   const observers=new Map(),f=await fixture(t,{dsh:{get:()=>null,on(name,fn){observers.set(name,fn);return()=>observers.delete(name);}}});
   f.emit('message',message('native-context-fact','合成北辰预算为三百元。'));

@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {V5StorageCodec,CURRENT_VERSION_JSON,backupStorageV1,migrateStorageV2} from './v5-storage-codec.js';
 import {retrievalTokens} from './v5-retrieval.js';
 
@@ -62,6 +62,18 @@ export class V5Store {
       CREATE TRIGGER IF NOT EXISTS lookup_fts_delete AFTER DELETE ON lookup BEGIN DELETE FROM lookup_fts_done WHERE id=old.id; DELETE FROM lookup_fts WHERE rowid=old.rowid; END;`);this.fts=true;}catch{this.fts=false;}
   }
   sql(query) { if(!this.statements.has(query))this.statements.set(query,this.db.prepare(query)); return this.statements.get(query); }
+  // Conservative, read-only cache identity: local row/schema writes,
+  // other-connection commits, and reopening the store all invalidate it.
+  changeToken() {
+    if(this.closed||this.writing||typeof this.db.isTransaction!=='boolean'||this.db.isTransaction)return null;
+    try{
+      this.changeTokenInstance??=randomUUID();
+      const local=this.sql('SELECT total_changes() AS changes').get().changes;
+      const external=this.sql('PRAGMA data_version').get().data_version;
+      const schema=this.sql('PRAGMA schema_version').get().schema_version;
+      return `${this.changeTokenInstance}:${local}:${external}:${schema}`;
+    }catch{return null;}
+  }
   tx(action) { if(this.writing)return action(); this.db.exec('BEGIN IMMEDIATE');this.writing=true;try{const result=action();this.db.exec('COMMIT');return result;}catch(error){this.db.exec('ROLLBACK');this.protectionRevision=(this.protectionRevision??0)+1;throw error;}finally{this.writing=false;} }
   meta(key,fallback=null) { const r=this.sql('SELECT json FROM meta WHERE key=?').get(key);return r?JSON.parse(r.json):structuredClone(fallback); }
   setMeta(key,value) { this.sql('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET json=excluded.json').run(key,JSON.stringify(value)); }

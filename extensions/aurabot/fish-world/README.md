@@ -1,5 +1,7 @@
 # Fish world life module
 
+1.3.56 requests normal SDK turn conclusion after fish_life_finish successfully prepares an ordinary round. Tool results and the complete batch still settle through the SDK before the existing completed/idle path commits the round. Timeouts, interruptions, unknown outcomes and the existing local readonly-recovery path retain their original handling. No database migration or admission-limit change.
+
 Canonical source: extensions/aurabot/fish-world. Node built-ins only, no new database or model assets. Requires compatible Aurabot module API with tools guards, session/event, llm/stream, Agent.whenIdle, sessionQuery and core/usage.js. Existing persona, MCP, QQ, keys, quotas, sharing and non-blocking prompt refresh remain in place.
 
 ## Purpose continuity
@@ -137,3 +139,11 @@ Version 1.3.42 allows current native proactive prompts in the verified owner's p
 Runtime JSON commits use an exclusively created unique temporary beside the canonical file. On Windows, EACCES, EBUSY and EPERM from the final rename retry only that same replacement, at most four waits totaling 240 ms. Serialization, transaction callbacks and world actions are not retried. The canonical file is never unlinked as a workaround. A hard failure retains its draft, leaves the previous canonical record intact and preserves the existing stop/rollback behavior; legacy temporary files are neither promoted nor removed automatically.
 
 The status snapshot exposes a bounded saveError with stage, system error code, rename attempts and whether the failed draft remains. Error text, stacks, credentials and state contents are excluded from diagnostics. Runtime schema 3 and life schema 2 are unchanged. Recovery should first preserve the canonical file, retained drafts and live state, compare business records, then reload this module through the host; do not replace the ledger merely because a draft has a newer timestamp.
+
+## Repeated preparation and unchanged-state work (1.3.55)
+
+Maintenance reuses a successful result only while its business version, identity, configuration and relevant deadlines remain unchanged. A finite fallback still revisits it. Real changes retain the original transaction, rollback and synchronous atomic persistence. Status retains its complete field shape and skips publication only when its committed sources are unchanged.
+
+Only an identical candidate's explicit size rejection may skip repeated recall and preparation. Real eligibility, identity, permission and admission are checked normally; the cached rejection never reserves a round or authorizes an action. The owned measurement source and current bound/unbound window are tracked separately, and input changes during asynchronous preparation invalidate the result. Missing memory-generation or host evidence bypasses this optimization. Relevant expiry boundaries and a fixed maximum of thirty seconds prevent indefinite reuse.
+
+No prompt/request budget, quota, model, window-rotation or automatic-action setting changes in this version. It reduces duplicate preparation; it does not fix an oversized prompt into eligibility or declare unfinished world purposes completed. Runtime schema 3 and life schema 2 remain unchanged.
