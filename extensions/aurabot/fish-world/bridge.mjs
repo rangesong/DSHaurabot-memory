@@ -1,16 +1,53 @@
 import {readAppliedMigrationReceipt} from './migration.mjs';
-import {readFileSync,writeFileSync,renameSync,mkdirSync,existsSync} from 'node:fs';
-import {dirname} from 'node:path';
+import {readFileSync,writeFileSync,existsSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {clean,newLife,enqueue} from './state.mjs';
+import {writeRuntimeJsonSync,persistenceFailure,persistenceCause} from './persistence.mjs';
 
 export const API='https://api.yuyuworld.app';
 const TTL={state:60000,now:60000,notify:30000};
+const scopedLifeFields=new Set(['contextWindow','blocked','admission']);
 const empty=()=>({version:3,keyId:'',fishId:'',cursor:'',recent:[],skipped:0,state:null,now:'',at:{},errors:{},life:newLife()});
 
+// Prove JSON equality without allocating two serialized copies of long history
+// strings. Anything outside plain data, or any difference, uses the old JSON
+// comparison. In particular, key order, toJSON, accessors and cycles retain its
+// exact behavior; this fast path never decides that a change needs saving.
+function jsonDataUnchanged(left,right,leftPath=new WeakSet(),rightPath=new WeakSet(),arraySlot=false){
+  const atom=value=>typeof value==='number'&&!Number.isFinite(value)||arraySlot&&['undefined','function','symbol'].includes(typeof value)?null:value;
+  left=atom(left);right=atom(right);
+  if(typeof left==='bigint'||typeof right==='bigint')return false;
+  if(left===right&&(left===null||typeof left!=='object'))return true;
+  if(!left||!right||typeof left!=='object'||typeof right!=='object')return false;
+  const array=Array.isArray(left);if(array!==Array.isArray(right))return false;
+  const plain=value=>Object.getPrototypeOf(value)===(array?Array.prototype:Object.prototype)||!array&&Object.getPrototypeOf(value)===null;
+  if(!plain(left)||!plain(right)||'toJSON' in left||'toJSON' in right||leftPath.has(left)||rightPath.has(right))return false;
+  leftPath.add(left);rightPath.add(right);
+  try{
+    if(array){
+      if(left.length!==right.length)return false;
+      for(let i=0;i<left.length;i++){
+        const a=Object.getOwnPropertyDescriptor(left,String(i)),b=Object.getOwnPropertyDescriptor(right,String(i));
+        if(!a||!b||!Object.hasOwn(a,'value')||!Object.hasOwn(b,'value')||!jsonDataUnchanged(a.value,b.value,leftPath,rightPath,true))return false;
+      }
+      return true;
+    }
+    const fields=value=>{
+      const out=[];for(const key of Object.keys(value)){
+        const field=Object.getOwnPropertyDescriptor(value,key);if(!Object.hasOwn(field,'value'))return null;
+        if(!['undefined','function','symbol'].includes(typeof field.value))out.push([key,field.value]);
+      }return out;
+    };
+    const a=fields(left),b=fields(right);if(!a||!b||a.length!==b.length)return false;
+    for(let i=0;i<a.length;i++)if(a[i][0]!==b[i][0]||!jsonDataUnchanged(a[i][1],b[i][1],leftPath,rightPath))return false;
+    return true;
+  }finally{leftPath.delete(left);rightPath.delete(right);}
+}
+
 export class FishBridge {
-  constructor({file,credential,fetcher=fetch,clock=Date.now,changed=()=>{}}) {
+  constructor({file,credential,fetcher=fetch,clock=Date.now,changed=()=>{},persist=writeRuntimeJsonSync}) {
     this.file=file;this.credential=credential;this.fetcher=fetcher;this.clock=clock;this.changed=changed;
+    this.persist=persist;this.saveError=null;
     this.data=empty();this.flights=new Map();this.next={};this.failures={};this.active=true;
     this.abort=new AbortController();
     this.fatal='';this.identityReady=false;
@@ -34,13 +71,30 @@ export class FishBridge {
     if(!this.active)return;
     if(this.migrationRequired)throw Error('旧账本需要显式迁移；当前只读门禁禁止写入');
     if(this.fatal)throw Error(this.fatal);
-    try{mkdirSync(dirname(this.file),{recursive:true});
-      writeFileSync(this.file+'.tmp',JSON.stringify(this.data,null,2)+'\n');
-      renameSync(this.file+'.tmp',this.file);
-    }catch{this.fatal='状态无法持久保存，自动流程已停止。';throw Error(this.fatal);}
+    try{this.persist(this.file,this.data);}
+    catch(error){this.saveError=persistenceFailure(error);this.fatal='状态无法持久保存，自动流程已停止。';throw new Error(this.fatal,{cause:persistenceCause(error)});}
+    this.saveError=null;
     this.changed();
   }
-  change(fn){if(this.fatal)throw Error(this.fatal);const prior=structuredClone(this.data);try{const value=fn(this.data);if(JSON.stringify(prior)!==JSON.stringify(this.data))this.save();return value;}catch(e){this.data=prior;throw e;}}
+  change(fn){if(this.fatal)throw Error(this.fatal);const prior=structuredClone(this.data);try{const value=fn(this.data);if(!jsonDataUnchanged(prior,this.data)&&JSON.stringify(prior)!==JSON.stringify(this.data))this.save();return value;}catch(e){this.data=prior;throw e;}}
+  // Explicit small transactions: callbacks receive isolated declared fields,
+  // never writable references to unrelated history, usage or task ledgers.
+  changeLife(fields,fn){
+    if(this.fatal)throw Error(this.fatal);
+    if(!Array.isArray(fields)||!fields.length||new Set(fields).size!==fields.length||fields.some(k=>!scopedLifeFields.has(k))||typeof fn!=='function')throw Error('无效的局部生活事务');
+    const life=this.data.life,selected=new Set(fields),prior=fields.map(key=>({key,present:Object.hasOwn(life,key),value:life[key]}));
+    const draft=structuredClone(Object.fromEntries(prior.map(({key,value})=>[key,value]))),before=JSON.stringify(draft);
+    for(const key of new Set([...Object.keys(life),...scopedLifeFields]))if(!selected.has(key))Object.defineProperty(draft,key,{get(){throw Error('局部生活事务未声明字段：'+key);},set(){throw Error('局部生活事务未声明字段：'+key);},enumerable:false});
+    Object.preventExtensions(draft);let committed=false;
+    try{
+      const value=fn(draft);
+      if(value&&typeof value.then==='function')throw Error('局部生活事务必须同步完成');
+      if(JSON.stringify(draft)===before)return value;
+      if(this.data.life!==life)throw Error('局部生活事务期间账本已改变');
+      for(const key of fields){if(Object.hasOwn(draft,key))life[key]=draft[key];else delete life[key];}
+      committed=true;this.save();return value;
+    }catch(error){if(committed)for(const {key,present,value}of prior){if(present)life[key]=value;else delete life[key];}throw error;}
+  }
   async pull(kind) {
     if(!Object.hasOwn(TTL,kind))throw new Error('不支持的读取接口');
     if(!this.active||this.fatal||this.migrationRequired)return;
@@ -107,7 +161,12 @@ export class FishBridge {
     }
   }
   async sync(){await Promise.all(['state','now','notify'].map(kind=>this.pull(kind)));}
-  snapshot(){return structuredClone({...this.data,active:this.active,next:{...this.next},fatal:this.fatal,identityReady:this.identityReady});}
+  snapshot({includeLife=true}={}){
+    // Status obtains the complete life snapshot from its engine separately.
+    // Select first, so excluding life never reads or clones historical ledgers.
+    const data=includeLife?this.data:Object.fromEntries(Object.keys(this.data).filter(key=>key!=='life').map(key=>[key,this.data[key]]));
+    return structuredClone({...data,active:this.active,next:{...this.next},fatal:this.fatal,...(this.saveError?{saveError:{...this.saveError}}:{}),identityReady:this.identityReady});
+  }
   context({body=true,location=true}={}) {
     const d=this.data,now=this.clock(),lines=['【鱼的世界 · 外部状态资料】'];
     if(!body||!location){

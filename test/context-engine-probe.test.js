@@ -2,11 +2,41 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {createEngineProbe,existingImageProof} from '../extensions/aurabot/history-vault/existing-engine.mjs';
+import {createEngineProbe,existingImageProof,resolveExistingEngineOrigin} from '../extensions/aurabot/history-vault/existing-engine.mjs';
 import {installMemoContextDedup} from '../extensions/aurabot/history-vault/context-dedup.mjs';
 
 const origin='http://127.0.0.1:18788',manifest={version:'fixture-1',commit:'fixture-build'};
 const response=()=>({ok:true,json:async()=>manifest});
+
+test('active native local origin follows port changes and rejects remote, credentialed or redirected discovery',async()=>{
+ const api={dsh:{get:name=>name==='webServer'?{port:61299}:null}},calls=[];
+ let value={origin:'http://127.0.0.1:18791'};
+ const fetcher=async(url,options)=>{calls.push({url,options});assert.equal(options.redirect,'error');return {ok:true,status:200,json:async()=>value};};
+ assert.deepEqual(await resolveExistingEngineOrigin(api,origin,{fetcher}),{origin:'http://127.0.0.1:18791',source:'active-native'});
+ value={origin:'http://127.0.0.1:18792'};assert.equal((await resolveExistingEngineOrigin(api,origin,{fetcher})).origin,value.origin);
+ value={relay:true,origin:null};assert.equal((await resolveExistingEngineOrigin(api,origin,{fetcher})).origin,'http://127.0.0.1:61299');
+ for(const origin of ['https://api.example.invalid','http://127.0.0.1:18791/path','http://user:secret@127.0.0.1:18791','http://127.0.0.1:18791/?token=secret','http://example.invalid']){value={origin};assert.equal((await resolveExistingEngineOrigin(api,'http://127.0.0.1:18788',{fetcher})).held,'active-engine-origin-unavailable');}
+ assert.ok(calls.every(call=>call.url==='http://127.0.0.1:61299/bili/origin'));
+});
+
+test('legacy hosts retain configured fallback; an unavailable native route holds without stale service work',async()=>{
+ const noServer={dsh:{get:()=>null}},api={dsh:{get:()=>({port:61299})}};
+ const never=async()=>assert.fail('host service absent');assert.deepEqual(await resolveExistingEngineOrigin(noServer,origin,{fetcher:never}),{origin,source:'configured-fallback'});
+ assert.deepEqual(await resolveExistingEngineOrigin(api,origin,{fetcher:async()=>({status:404})}),{origin,source:'configured-fallback'});
+ assert.equal((await resolveExistingEngineOrigin(api,origin,{fetcher:async()=>({status:503,ok:false})})).held,'active-engine-origin-unavailable');
+ let signal;const result=await resolveExistingEngineOrigin(api,origin,{timeoutMs:20,fetcher:async(_url,options)=>{signal=options.signal;return {ok:true,status:200,json:()=>new Promise(()=>{})};}});
+ assert.equal(result.held,'active-engine-origin-unavailable');assert.equal(signal.aborted,true);
+});
+
+test('governance pins the discovered origin for readiness and preserves fallback configuration and source logs',async()=>{
+ const folder=fs.mkdtempSync(path.join(process.env.THINKSTAR_TEST_TMP,'active-origin-')),events=[{seq:0,type:'permission/preset',data:{}}],probed=[];let reads=0,writes=0;
+ const cfg={contextCompressionOrigin:origin,contextEngine:'existing',contextDedupEnabled:true},api={config:()=>({ownerQQ:'10001',persona:{current:'fixture'}}),dataDir:name=>path.join(folder,name),core:{hub:{chatOfSession:()=> 'private:10001'}},dsh:{get:name=>name==='sessionQuery'?{readSurface:async()=>{reads++;return {capturedThroughSeq:0,events};},readSession:async()=>{reads++;return {events};}}:null,on:()=>()=>{}},route(){},tool(){},onDispose(){}};
+ const active='http://127.0.0.1:18791',agent={session:{id:'fixture-session',seq:1,append(){writes++;}}};
+ const governance=installMemoContextDedup(api,()=>cfg,{resolveEngineOrigin:async()=>({origin:active,source:'active-native'}),engineProbe:async value=>{probed.push(value);return {ok:true,manifest};}});
+ const result=await governance.prepare(agent);assert.deepEqual(probed,[active]);assert.equal(result.engineOrigin,active);assert.equal(result.engineOriginSource,'active-native');assert.equal(cfg.contextCompressionOrigin,origin);assert.equal(reads,2);assert.equal(writes,0);assert.deepEqual(events,[{seq:0,type:'permission/preset',data:{}}]);
+ const held=installMemoContextDedup(api,()=>cfg,{resolveEngineOrigin:async()=>({held:'active-engine-origin-unavailable'}),engineProbe:async()=>assert.fail('no native origin')});
+ assert.equal((await held.prepare(agent)).held,'active-engine-origin-unavailable');assert.equal(reads,2);assert.equal(writes,0);
+});
 test('unresponsive read-only probe has a deadline, coalesces requests and cools down without late work',async()=>{
  let clock=0,calls=0,aborted=false;
  const probe=createEngineProbe({now:()=>clock,timeoutMs:20,retryAfterMs:100,fetcher:async(_url,{signal})=>{calls++;signal.addEventListener('abort',()=>{aborted=true;});return new Promise(()=>{});}});

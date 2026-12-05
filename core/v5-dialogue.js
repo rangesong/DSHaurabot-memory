@@ -51,16 +51,29 @@ export class V5Dialogue {
     if(candidates.length!==1)return null;
     const turn=candidates[0];turn.host_turn_id=String(host_turn_id);turn.host_started_at=at;turn.association='host_turn_bound';this.save('dialogue_turns',turn);return turn;
   }
-  observeReply({scope,text,at=this.r.clock(),source_id=null,message_id=null,stage='prepared_at_send_hook',session_id=null,turn_id=null,host_turn_id=null,binding_verified=false}={}){
+  completedModelBinding(row,{session_id,text,request_receipt_id}={}){
+    if(!request_receipt_id||!session_id)return false;
+    const recall=this.r.store.sql('SELECT json FROM recalls WHERE id=?').get(row.id);
+    const receipt=recall&&JSON.parse(recall.json).host_receipts?.find(item=>item.id===request_receipt_id);
+    return !!receipt&&receipt.completion==='completed'&&receipt.output_digest===digest(text)&&String(receipt.session_id).replace(/^session-/,'')===String(session_id).replace(/^session-/,'');
+  }
+  replyMatches(row,text){return !!row?.reply&&(row.reply_digest===digest(text)||cleanReply(row.reply)===cleanReply(text));}
+  completedReplyTurn({scope,session_id,text,at=this.r.clock()}={}){
+    const session=String(session_id).replace(/^session-/,''),rows=this.r.store.sql('SELECT json FROM dialogue_turns WHERE scope=? ORDER BY created DESC LIMIT 12').all(scope).map(x=>JSON.parse(x.json));
+    const candidates=rows.filter(row=>String(row.session_id).replace(/^session-/,'')===session&&this.replyMatches(row,text)&&row.reply_at<=at+1000&&at-row.reply_at<30*60000&&this.validTurn(row));
+    return candidates.length===1?candidates[0]:null;
+  }
+  observeReply({scope,text,at=this.r.clock(),source_id=null,message_id=null,stage='prepared_at_send_hook',session_id=null,turn_id=null,host_turn_id=null,binding_verified=false,request_receipt_id=null}={}){
     const rows=this.r.store.sql('SELECT json FROM dialogue_turns WHERE scope=? AND created<=? ORDER BY created DESC LIMIT 12').all(scope,at+1000).map(row=>JSON.parse(row.json));
     const row=turn_id?rows.find(item=>item.id===turn_id):rows.find(item=>at-item.created_at<15*60000&&(!session_id||item.session_id===session_id)&&(!item.reply||cleanReply(item.reply)===cleanReply(text)));
     if(!row)return null;
     const exact=binding_verified&&host_turn_id!=null&&row.host_turn_id===String(host_turn_id);
+    const requestExact=this.completedModelBinding(row,{session_id,text,request_receipt_id});
     if(session_id&&String(row.session_id).replace(/^session-/,'')!==String(session_id).replace(/^session-/,''))return null;
-    if(at<row.created_at-1000||(!exact&&at-row.created_at>15*60000))return null;
-    if(row.reply&&cleanReply(row.reply)!==cleanReply(text)&&(!exact||row.output_finalized))return null;
+    if(at<row.created_at-1000||(!exact&&!requestExact&&at-row.created_at>15*60000))return null;
+    if(row.reply&&!this.replyMatches(row,text)&&(!requestExact||row.output_finalized))return null;
     if(row.reply&&row.reply!==text)row.previous_reply_source_ids=unique([...(row.previous_reply_source_ids??[]),row.reply_source_id].filter(Boolean)).slice(-8);
-    row.reply=short(text,4000);row.reply_at=at;row.reply_source_id=source_id;row.reply_message_id=message_id??row.reply_message_id;row.delivery=stage;row.status='reply_observed';row.association=exact?'verified_host_turn':'request_correlated';row.output_finalized=stage==='completed_session_output_not_delivery';this.save('dialogue_turns',row);
+    row.reply=short(text,4000);row.reply_digest=digest(text);row.reply_at=at;row.reply_source_id=source_id;row.reply_message_id=message_id??row.reply_message_id;row.delivery=stage;row.status='reply_observed';row.association=exact?'verified_host_turn':requestExact?'verified_model_request':'request_correlated';row.output_finalized=stage==='completed_session_output_not_delivery';this.save('dialogue_turns',row);
     const social=['observed_host_activity','observed_host_journal'].includes(stage);
     this.activity({id:(social?'interaction:':'generated:')+row.id,scope,category:social?'interaction':'task',title:social?'观察到大肥鱼的对话回应':'生成了本轮回复内容',at,status:stage,source_refs:source_id?[source_id]:[],detail:{turn_id:row.id,chat_id:row.chat_id,text:short(text,280),delivery:stage}});return row;
   }

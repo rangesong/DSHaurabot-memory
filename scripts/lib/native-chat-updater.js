@@ -54,7 +54,7 @@ export async function updateNativeChat({root,host,data,transforms,apply=false,cl
  const seen=new Set();
  for(const change of transforms){
   const key=change.area+'/'+change.path;
-  need(['host/src/chat/hub.js','host/src/purpose/engine.js','host/src/purpose/module.js','host/src/purpose/evidence.js','host/src/purpose/outreach-guard.js','host/src/modules/purpose/index.js','modules/memory/index.mjs','modules/memory/context-review.js','modules/memory/memory.js','host/client/client.js','host/src/autotelic/runtime.js','host/src/autotelic/reflect.js','host/src/core/backup.js','host/src/core/backup-push.js','host/src/core/backup-zip64.js','host/src/host.js'].includes(key)&&!seen.has(key),'Unreviewed or duplicate native repair target');seen.add(key);
+  need(['host/src/chat/hub.js','host/src/chat/owner-delivery.js','host/src/chat/input-context.js','host/src/onebot/outbox.js','host/src/modules/qq-tools/index.js','host/src/purpose/engine.js','host/src/purpose/module.js','host/src/purpose/evidence.js','host/src/purpose/outreach-guard.js','host/src/modules/purpose/index.js','modules/memory/index.mjs','modules/memory/context-review.js','modules/memory/memory.js','host/client/client.js','host/src/autotelic/runtime.js','host/src/autotelic/reflect.js','host/src/core/backup.js','host/src/core/backup-push.js','host/src/core/backup-zip64.js','host/src/host.js'].includes(key)&&!seen.has(key),'Unreviewed or duplicate native repair target');seen.add(key);
   const before=entries.get(key),next=change.transform(before?.toString('utf8')??null,{version:snapshot.version});
   need(typeof next==='string'&&next.length>0,'Native transform produced no code');
   const syntax=spawnSync(process.execPath,['--check','--input-type=module'],{input:next,encoding:'utf8',windowsHide:true});
@@ -69,6 +69,8 @@ export async function updateNativeChat({root,host,data,transforms,apply=false,cl
  })};
  const fingerprint=entries=>sha256(JSON.stringify([...entries].map(([name,value])=>({name,sha256:sha256(value)})).sort((a,b)=>a.name.localeCompare(b.name,'en'))));
  const initialTree=fingerprint(snapshot.entries),beforeCommit=async()=>{await validateHost?.();need(fingerprint(nativeChatSnapshot({host:snapshot.host,data:snapshot.data}).entries)===initialTree,'Native program file set changed during recovery verification');};
+ if(apply&&seen.has('host/src/chat/owner-delivery.js')){need(typeof validateHost==='function','Owner delivery repair requires an idle or stopped host validator');await validateHost();}
+ if(apply&&seen.has('host/src/chat/input-context.js')){need(typeof validateHost==='function','Owner input-context repair requires an idle or stopped host validator');await validateHost();}
  const receipt=await updateWorkHours({root,host:snapshot.host,modules:snapshot.modules,manifest,apply,client,archiveLabel:'native-chat',beforeCommit});
  const metadataHashes=apply?{backup_manifest_sha256:sha256(fs.readFileSync(checkedPath(root,path.join(receipt.backup,'backup-manifest.json')))),backup_receipt_sha256:sha256(fs.readFileSync(checkedPath(root,path.join(receipt.backup,'receipt.json'))))}:{};
  return {...receipt,...metadataHashes,version:snapshot.version,changes,archivedProgramFiles:snapshot.entries.size,archivedProgramBytes:snapshot.bytes,restart_required:apply};

@@ -8,9 +8,10 @@ import { startThinkstar } from '../adapters/aurabot/module/lib/host-bridge.js';
 import { HostModelClient } from '../adapters/aurabot/module/lib/host-model-client.js';
 import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
+import { createOwnerInputContextChannel } from '../adapters/aurabot/native/input-context.js';
 
 const runtimeRoot=testRuntimeRoot(fileURLToPath(new URL('../runtime-data/',import.meta.url)));
-async function fixture(t,{dsh,readMethods={}}={}){
+async function fixture(t,{dsh,readMethods={},nativeInputContext=true}={}){
   mkdirSync(runtimeRoot,{recursive:true});const dir=mkdtempSync(join(runtimeRoot,'module-test-')),instances=[];
   const config={debug:false,persona:{current:'alpha'}},settings={mode:'active',captureGroups:false,captureOtherPrivate:false,contextTokens:1536,allowHostModel:false};
   const listeners=new Map(),routes=new Map(),timers=[],blocked=new Set(),contexts=[],tools=[];let counter=0;const builtin={remembers:uid=>!blocked.has(String(uid)),add:()=>({ok:true,id:'synthetic-'+(++counter)}),addEvent:()=>({ok:true,id:'event-'+(++counter)}),remove:()=>true,noteVia:()=>({ok:true}),invalidate:()=>true,restore:()=>({ok:true}),setNoMemory:()=>({ok:true}),handleCommand:()=>({ok:true,forgotten:true})};
@@ -21,11 +22,113 @@ async function fixture(t,{dsh,readMethods={}}={}){
     every(ms,fn){timers.push(fn);return()=>{};},route(path,fn,options){routes.set(path,{fn,options});return()=>routes.delete(path);}};
   const start=async()=>{const module=await startThinkstar(api);instances.push(module);return module;};
   t.after(async()=>{for(const module of instances.reverse())await module.dispose();assert.equal(dirname(resolve(dir)),resolve(runtimeRoot));assert.ok(basename(dir).startsWith('module-test-'));rmSync(dir,{recursive:true,force:true});});
-  const emit=(event,...args)=>(listeners.get(event)??[]).map(fn=>fn(...args));
-  return {module:await start(),start,api,config,settings,listeners,routes,timers,blocked,emit,contexts,tools,builtin};
+  const inputContexts=[];
+  const emit=(event,...args)=>{
+    const info=args[1];
+    if(event==='prompt'&&nativeInputContext&&info?.chat?.kind==='private'&&api.isOwner(info.chat.userId)&&!info.inputContext){
+      const entry={inputId:'synthetic-input-'+(inputContexts.length+1),packets:[]};inputContexts.push(entry);
+      info.inputContext={protocol:'aurabot-input-context/v1',inputId:entry.inputId,contribute(packet){entry.packets.push({...packet});return true;}};
+    }
+    return (listeners.get(event)??[]).map(fn=>fn(...args));
+  };
+  const packetText=(inputId=inputContexts.at(-1)?.inputId)=>inputContexts.find(entry=>entry.inputId===inputId)?.packets.map(packet=>packet.text).join('\n')??'';
+  const requestMessages=(content,{inputId=inputContexts.at(-1)?.inputId}={})=>{
+    const entry=inputContexts.find(item=>item.inputId===inputId),sections=(entry?.packets??[]).map(packet=>({name:`aurabot-input-context:${inputId}:${packet.packetId}`,text:packet.text}));
+    return [{id:inputId,role:'user',source:{kind:'aurabot'},content},...(sections.length?[{id:'synthetic-runtime-'+inputId,role:'user',source:{kind:'runtime-context',form:'snapshot',sections},content:[{type:'text',text:'<system-reminder>\n'+sections.map(section=>section.text).join('\n\n').replace(/<\/system-reminder\s*>/gi,tag=>`<\\${tag.slice(1)}`)+'\n</system-reminder>'}]}]:[])];
+  };
+  return {module:await start(),start,api,config,settings,listeners,routes,timers,blocked,emit,contexts,tools,builtin,inputContexts,packetText,requestMessages};
 }
 const message=(id,text,extra={})=>({kind:'private',chatId:'private:100',userId:'100',groupId:'',messageId:String(id),nickname:'合成主人',text,raw:{time:1794567000},...extra});
 const chat={kind:'private',chatId:'private:100',userId:'100'};
+
+test('owner context is contributed under its exact input while genuine owner text stays unchanged',async t=>{
+  const observers=new Map(),f=await fixture(t,{dsh:{get:()=>null,on(name,fn){observers.set(name,fn);return()=>observers.delete(name);}}});
+  f.emit('message',message('native-context-fact','合成北辰预算为三百元。'));
+  const input=[{type:'text',text:'北辰预算？我是在问 Thinkstar 这个名字。'}],info={chat,sessionId:'native-owner',queryText:'北辰预算'};
+  const output=await f.emit('prompt',input,info)[0];assert.deepEqual(output,input);assert.ok(f.packetText().includes('三百元'));
+  assert.equal(f.inputContexts[0].packets[0].isCurrent(),true);
+  assert.equal(f.module.status().owner_input_context.last.state,'contributed');
+  const request={sessionId:info.sessionId,messages:f.requestMessages(output)};
+  for await(const chunk of observers.get('llm/stream')(request,()=>({async *[Symbol.asyncIterator](){yield {type:'finish',reason:{kind:'stop'}};}}))){}
+  const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});try{const row=JSON.parse(db.prepare('SELECT json FROM recalls ORDER BY created DESC LIMIT 1').get().json);assert.equal(row.input_context.state,'contributed');assert.equal(row.host_receipts[0].message_id,info.inputContext.inputId);assert.equal(row.host_receipts[0].input_context.packet_id,row.id);assert.equal(row.actual_use,'unknown');}finally{db.close();}
+});
+
+test('the real native channel and Thinkstar exchange exact input sections without a user-body fallback',async t=>{
+  for(const role of ['owner','guest']){
+  const observers=new Map(),events=new Map(),contexts=new Map(),session={id:'synthetic-real-native-channel-'+role};
+  const agent={session,ctx:{on(name,fn){events.set(name,fn);return()=>events.delete(name);},systemPrompt:{context(value){contexts.set(value.name,value);return()=>contexts.delete(value.name);}},effect(){}}};
+  const channel=createOwnerInputContextChannel({identity:()=> 'synthetic-alpha',current:record=>record.agent===agent});t.after(()=>channel.dispose());
+  const f=await fixture(t,{nativeInputContext:false,dsh:{get:()=>null,on(name,fn){observers.set(name,fn);return()=>observers.delete(name);}}});
+  f.emit('message',message('native-abi-fact','合成北辰项目预算三百元。'));
+  const inputId='synthetic-native-abi-input-'+role,draft=channel.prepare({agent,chat,owner:'100',speakers:role==='owner'?['100']:[],inputId}),input=[{type:'text',text:'北辰预算'}];
+  const output=await f.emit('prompt',input,{chat,sessionId:session.id,queryText:'北辰预算',inputContext:draft.capability})[0];
+  assert.deepEqual(output,input);draft.seal();const owner={id:inputId,role:'user',source:{kind:'aurabot',speaker:{role,chat:'private'}},content:output};assert.equal(draft.commit(owner),true);
+  assert.ok([...contexts.values()].every(value=>value.text({agent})===''),'queued evidence is not active yet');
+  channel.observe(session,{type:'turn/start',data:{turn:1}});events.get('agent/inbox/claimed')({agent,message:owner,turn:1});channel.observe(session,{type:'step/start',data:{turn:1,step:1}});
+  const sections=[...contexts.values()].map(value=>({name:value.name,text:value.text({agent})})).filter(x=>x.text);assert.equal(sections.length,1);assert.ok(sections[0].text.includes('三百元'));
+  const runtime={id:'synthetic-native-snapshot',role:'user',source:{kind:'runtime-context',form:'snapshot',sections},content:[{type:'text',text:'<system-reminder>\n'+sections[0].text.replace(/<\/system-reminder\s*>/gi,tag=>`<\\${tag.slice(1)}`)+'\n</system-reminder>'}]};
+  for await(const chunk of observers.get('llm/stream')({sessionId:session.id,messages:[owner,runtime]},()=>({async *[Symbol.asyncIterator](){yield {type:'finish',reason:{kind:'stop'}};}}))){}
+  const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});try{const row=JSON.parse(db.prepare('SELECT json FROM recalls ORDER BY created DESC LIMIT 1').get().json);assert.equal(row.host_receipts[0].input_context.section_name,sections[0].name);}finally{db.close();}
+  f.settings.mode='observe';assert.ok([...contexts.values()].every(value=>value.text({agent})===''));f.settings.mode='active';assert.ok([...contexts.values()].every(value=>value.text({agent})===''),'a revoked packet cannot return after re-enabling');
+  }
+});
+
+test('queued owner contribution guards stop supplying data after pause, persona change or source removal',async t=>{
+  for(const [index,invalidate] of [f=>{f.settings.mode='observe';},f=>{f.settings.masterEnabled=false;},f=>{f.config.persona.current='other';},f=>{f.builtin.remove(f.guardedSourceId);}].entries()){
+    const f=await fixture(t);f.guardedSourceId=f.builtin.add({chatId:chat.chatId,about:'100',text:'合成北辰预算三百元。'}).id;
+    await f.emit('prompt',[{type:'text',text:'北辰预算'}],{chat,sessionId:'guarded-owner',queryText:'北辰预算'})[0];
+    const guard=f.inputContexts[0].packets[0].isCurrent;assert.equal(guard(),true);invalidate(f);
+    const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});let state;try{const row=JSON.parse(db.prepare('SELECT json FROM recalls ORDER BY created DESC LIMIT 1').get().json);state={index,context:row.context.map(x=>({id:x.id,exists:!!db.prepare('SELECT id FROM memories WHERE id=?').get(x.id)})),packetIncludesFact:f.packetText().includes('三百元')};}finally{db.close();}
+    assert.equal(guard(),false,JSON.stringify(state));
+  }
+});
+
+test('a real same-ID memory correction revokes queued old text and prevents a stale receipt',async t=>{
+  const observers=new Map(),f=await fixture(t,{dsh:{get:()=>null,on(name,fn){observers.set(name,fn);return()=>observers.delete(name);}}});
+  f.emit('message',message('revise-source','合成北辰预算三百元。'));
+  const input=[{type:'text',text:'北辰预算'}],output=await f.emit('prompt',input,{chat,sessionId:'revision-owner',queryText:'北辰预算'})[0],packet=f.inputContexts[0].packets[0];
+  assert.equal(packet.isCurrent(),true);
+  const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});let selected;try{const row=JSON.parse(db.prepare('SELECT json FROM recalls ORDER BY created DESC LIMIT 1').get().json),id=row.context[0].id;selected=JSON.parse(db.prepare('SELECT json FROM memories WHERE id=?').get(id).json);}finally{db.close();}
+  const req=Readable.from([Buffer.from(JSON.stringify({scope:selected.scope,id:selected.id,expected_revision:selected.revision,text:'合成北辰预算已更正为四百元。',reason:'synthetic current revision proof'}))]);Object.assign(req,{method:'POST',url:'/aurabot/api/ext/thinkstar-memory/atlas/api/v5/revise',headers:{host:'127.0.0.1:9','content-type':'application/json'},socket:{localPort:9}});
+  let corrected;await f.routes.get('/atlas/api/v5/revise').fn(req,{writeHead(){},end(value){corrected=JSON.parse(value);}});assert.equal(corrected.memory.id,selected.id);assert.equal(corrected.memory.revision,selected.revision+1);assert.equal(corrected.memory.validity,'current');assert.equal(packet.isCurrent(),false);
+  // Deliberately present a stale synthetic snapshot: the observer independently
+  // checks the bound memory revision rather than trusting the producer guard.
+  for await(const chunk of observers.get('llm/stream')({sessionId:'revision-owner',messages:f.requestMessages(output)},()=>({async *[Symbol.asyncIterator](){yield {type:'finish',reason:{kind:'stop'}};}}))){}
+  const check=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});try{const row=JSON.parse(check.prepare('SELECT json FROM recalls ORDER BY created DESC LIMIT 1').get().json);assert.equal(row.host_receipts,undefined);assert.equal(row.input_context.reference_versions.find(ref=>ref.id===selected.id).revision,selected.revision);}finally{check.close();}
+});
+
+test('owner missing, rejected and throwing channels never fall back to visible technical packets',async t=>{
+  for(const mode of ['missing','rejected','throws']){
+    const observers=new Map(),f=await fixture(t,{nativeInputContext:false,dsh:{get:()=>null,on(name,fn){observers.set(name,fn);return()=>observers.delete(name);}}});
+    f.emit('message',message('held-'+mode,'合成北辰预算是三百元。'));
+    const input=[{type:'text',text:'合成主人原话、引用和代码保持原样。'}],info={chat,sessionId:'real-owner',queryText:'北辰预算',isolated:true};
+    if(mode!=='missing')info.inputContext={protocol:'aurabot-input-context/v1',inputId:'synthetic-'+mode,contribute(){if(mode==='throws')throw Error('synthetic closed capability');return false;}};
+    const output=await f.emit('prompt',input,info)[0];assert.deepEqual(output,input);
+    for await(const chunk of observers.get('llm/stream')({sessionId:'real-owner',messages:[{id:'synthetic-unbound',role:'user',source:{kind:'aurabot'},content:output}]},()=>({async *[Symbol.asyncIterator](){yield {type:'finish',reason:{kind:'stop'}};}}))){}
+    const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});try{const row=JSON.parse(db.prepare('SELECT json FROM recalls ORDER BY created DESC LIMIT 1').get().json);assert.equal(row.input_context.state,mode==='missing'?'missing':'rejected');assert.equal(row.request_inclusion,mode==='missing'?'held_missing_input_context_channel':'held_rejected_input_context_channel');assert.equal(row.host_receipts,undefined);assert.ok(f.module.readHistory(chat).items.some(x=>x.text==='合成北辰预算是三百元。'));}finally{db.close();}
+  }
+});
+
+test('group and other-private prompts retain their existing path without using the owner capability',async t=>{
+  for(const target of [{kind:'group',chatId:'group:300',groupId:'300',userId:'200'},{kind:'private',chatId:'private:200',userId:'200'}]){
+    const f=await fixture(t);f.settings.captureGroups=true;f.settings.captureOtherPrivate=true;
+    f.emit('message',message('other','合成群星预算三百元。',{...target}));
+    const output=await f.emit('prompt',[{type:'text',text:'群星预算'}],{chat:target,sessionId:'other-session',queryText:'群星预算',inputContext:{protocol:'aurabot-input-context/v1',inputId:'not-owner',contribute:()=>assert.fail('other chats must not use owner transport')}})[0];
+    assert.ok(output.some(block=>block.text?.includes('Thinkstar 同人格同聊天资料')));assert.equal(f.module.status().owner_input_context.contributed,0);
+  }
+});
+
+test('identical queued owner queries with asynchronous preparation never borrow another input capability',async t=>{
+  const f=await fixture(t);f.settings.allowHostModel=true;
+  for(let i=0;i<4;i++)f.emit('message',message('queued-fact-'+i,'合成绑定缓存主题 之前的北辰预算资料 '+i));
+  const configRoute=f.routes.get('/atlas/api/v5/config').fn;
+  const req=Readable.from([Buffer.from(JSON.stringify({region:'W2',values:{rerank_enabled:1},expected_version:1}))]);Object.assign(req,{method:'POST',url:'/aurabot/api/ext/thinkstar-memory/atlas/api/v5/config',headers:{host:'127.0.0.1:9','content-type':'application/json'},socket:{localPort:9}});
+  let configured;await configRoute(req,{writeHead(){},end(value){configured=JSON.parse(value);}});assert.equal(configured.effective_config?.W2.rerank_enabled,1);
+  const releases=[];let calls=0;f.api.ask=async({text})=>{const value=JSON.parse(text);calls++;await new Promise(resolve=>releases.push(resolve));return JSON.stringify({ids:value.candidates.map(row=>row.id)});};
+  const input=[{type:'text',text:'之前合成绑定缓存主题的北辰预算'}],a=f.emit('prompt',input,{chat,sessionId:'queued-owner',queryText:input[0].text})[0],b=f.emit('prompt',input,{chat,sessionId:'queued-owner',queryText:input[0].text})[0];
+  for(let i=0;i<30&&calls<2;i++)await new Promise(setImmediate);assert.equal(calls,2);for(const release of releases)release();
+  assert.deepEqual(await a,input);assert.deepEqual(await b,input);assert.equal(f.inputContexts.length,2);assert.ok(f.inputContexts.every(entry=>entry.packets.length===1));assert.notEqual(f.inputContexts[0].packets[0].packetId,f.inputContexts[1].packets[0].packetId);
+});
 
 test('master switch pauses capture, prompt injection, jobs and model access without disabling native memory',async t=>{
   const f=await fixture(t);f.emit('message',message('before','合成旧记事'));const before=f.module.status().stats.sources;f.settings.masterEnabled=false;
@@ -37,18 +140,18 @@ test('real adapter keeps assistant output outside user input roots and injects a
   const observers=new Map(),f=await fixture(t,{dsh:{get:()=>null,on:(name,fn)=>{observers.set(name,fn);return()=>observers.delete(name);}}});f.api.send=()=>assert.fail('QQ sending is forbidden');
   for(const [id,query,reply]of [['one','聊聊今天','好啊，天气不错。'],['two','取完快递了','那快去吃饭']]){
     f.emit('message',message(id,query,{raw:{time:Date.now()/1000}}));const output=await f.emit('prompt',[{type:'text',text:query}],{chat,sessionId:'learning',queryText:query})[0];
-    const request={sessionId:'learning',messages:[{role:'user',source:{kind:'aurabot'},content:output}]};
+    const request={sessionId:'learning',messages:f.requestMessages(output)};
     for await(const chunk of observers.get('llm/stream')(request,()=>({async *[Symbol.asyncIterator](){yield {type:'block-end',block:{type:'text',text:reply}};yield {type:'finish',reason:{kind:'stop'}};}}))){}
   }
   f.emit('message',message('correction','我刚刚吃过饭，你这回答不对',{raw:{time:(Date.now()+1500)/1000}}));
-  const output=await f.emit('prompt',[{type:'text',text:'现在要不要提醒我吃饭'}],{chat,sessionId:'learning',queryText:'现在要不要提醒我吃饭'})[0];assert.ok(output.some(b=>b.text?.includes('先核对最近原话')));
+  const output=await f.emit('prompt',[{type:'text',text:'现在要不要提醒我吃饭'}],{chat,sessionId:'learning',queryText:'现在要不要提醒我吃饭'})[0];assert.ok(f.packetText().includes('先核对最近原话'));
 });
 
 test('the real message and final reply hooks close a unique one-off from a contextual owner completion without sending',async t=>{
   const observers=new Map(),f=await fixture(t,{dsh:{get:()=>null,on:(name,fn)=>{observers.set(name,fn);return()=>observers.delete(name);}}});f.api.send=()=>assert.fail('QQ sending is forbidden');
   const now=Date.now();f.emit('message',message('once-request','今天晚上回房间时提醒我把合成洗衣液拿回去',{raw:{time:(now-5000)/1000}}));f.timers[0]();
   f.emit('message',message('going-back','我回房间了',{raw:{time:(now-1000)/1000}}));const content=await f.emit('prompt',[{type:'text',text:'我回房间了'}],{chat,sessionId:'reminder-completion',queryText:'我回房间了'})[0];
-  for await(const chunk of observers.get('llm/stream')({sessionId:'reminder-completion',messages:[{role:'user',source:{kind:'aurabot'},content}]},()=>({async *[Symbol.asyncIterator](){yield {type:'block-end',block:{type:'text',text:'别忘了把合成洗衣液拿回去。'}};yield {type:'finish',reason:{kind:'stop'}};}}))){}
+  for await(const chunk of observers.get('llm/stream')({sessionId:'reminder-completion',messages:f.requestMessages(content)},()=>({async *[Symbol.asyncIterator](){yield {type:'block-end',block:{type:'text',text:'别忘了把合成洗衣液拿回去。'}};yield {type:'finish',reason:{kind:'stop'}};}}))){}
   assert.deepEqual(f.emit('message',message('done','带了带了',{raw:{time:(Date.now()+1500)/1000}})),[false]);
   const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});try{const items=db.prepare("SELECT json FROM memories WHERE kind='intent'").all().map(row=>JSON.parse(row.json));assert.equal(items.length,1);assert.equal(items[0].attributes.status,'completed');assert.ok(items[0].attributes.closure.source_id.endsWith(':input:host_message:done'));}finally{db.close();}
 });
@@ -57,7 +160,7 @@ test('ordinary reaction schedules a capped background model review without sendi
   const observers=new Map(),f=await fixture(t,{dsh:{get:()=>null,on:(n,fn)=>{observers.set(n,fn);return()=>observers.delete(n);}}});f.settings.allowHostModel=true;let calls=0;
   f.api.ask=async({text})=>{calls++;const input=JSON.parse(text);return JSON.stringify({items:input.items.map(x=>({id:x.id,is_feedback:true,meaning:'comfort',reason:'接住先前道歉'}))});};
   f.emit('message',message('q','刚才怎么回事',{raw:{time:Date.now()/1000}}));const content=await f.emit('prompt',[{type:'text',text:'刚才怎么回事'}],{chat,sessionId:'background-feedback',queryText:'刚才怎么回事'})[0];
-  for await(const chunk of observers.get('llm/stream')({sessionId:'background-feedback',messages:[{role:'user',source:{kind:'aurabot'},content}]},()=>({async *[Symbol.asyncIterator](){yield {type:'block-end',block:{type:'text',text:'对不起，我理解错了。'}};yield {type:'finish',reason:{kind:'stop'}};}}))){}
+  for await(const chunk of observers.get('llm/stream')({sessionId:'background-feedback',messages:f.requestMessages(content)},()=>({async *[Symbol.asyncIterator](){yield {type:'block-end',block:{type:'text',text:'对不起，我理解错了。'}};yield {type:'finish',reason:{kind:'stop'}};}}))){}
   assert.deepEqual(f.emit('message',message('reaction','摸摸头',{raw:{time:(Date.now()+1500)/1000}})),[false]);await new Promise(resolve=>setTimeout(resolve,20));assert.equal(calls,1);
   const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});try{const row=JSON.parse(db.prepare('SELECT json FROM dialogue_feedback ORDER BY created DESC LIMIT 1').get().json);assert.equal(row.model_review.mode,'interactive');assert.equal(row.interpretation.meaning,'comfort');assert.equal(row.interpretation.approval,false);}finally{db.close();}
 });
@@ -67,8 +170,8 @@ test('ordinary prompt, completed model text and natural feedback join in the rea
   const f=await fixture(t,{dsh});f.api.send=()=>assert.fail('QQ sending is forbidden');
   const now=Date.now();f.emit('message',message('pref','当我疲惫时，以后请简短陪伴，不要连续追问。',{raw:{time:(now-5000)/1000}}));f.timers[0]();
   f.emit('message',message('ask','我今天很疲惫',{raw:{time:(now-1000)/1000}}));
-  const [output]=f.emit('prompt',[{type:'text',text:'我今天很疲惫'}],{chat,sessionId:'ordinary-learning',queryText:'我今天很疲惫'});assert.ok(output[0].text.includes('减少追问'));
-  const request={...route,sessionId:'ordinary-learning',messages:[{role:'user',source:{kind:'aurabot'},content:output}]};
+  const [output]=f.emit('prompt',[{type:'text',text:'我今天很疲惫'}],{chat,sessionId:'ordinary-learning',queryText:'我今天很疲惫'});assert.ok(f.packetText().includes('减少追问'));
+  const request={...route,sessionId:'ordinary-learning',messages:f.requestMessages(output)};
   for await(const chunk of observers.get('llm/stream')(request,()=>({async *[Symbol.asyncIterator](){yield {type:'block-end',index:0,block:{type:'text',text:'好，我在这里陪你，今天先不追问。'}};yield {type:'finish',reason:{kind:'stop'}};}}))){}
   f.emit('message',message('feedback','摸摸头',{raw:{time:(Date.now()+1500)/1000}}));
   const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});try{
@@ -122,14 +225,14 @@ test('group opt-in still honours current memory opt-out on both capture and reca
 test('prompt excludes known archive message IDs and budgets the serialized evidence',async t=>{
   const f=await fixture(t);f.emit('message',message(1,'项目：合成晨星；预算上限300元'));f.emit('message',message(2,'这轮刚发送的晨星消息'));
   const input=[{type:'text',text:'现在查合成晨星'}],info={chat,sessionId:'synthetic-session',queryText:'合成晨星',archiveMessages:[{id:'qq::2'}],recentMessages:[]};
-  const [output]=f.emit('prompt',input,info);assert.notEqual(output,input);assert.ok(output[0].text.includes('300元'));assert.ok(!output[0].text.includes('这轮刚发送'));assert.ok(Math.ceil(output[0].text.length/2)<=f.settings.contextTokens);
+  const [output]=f.emit('prompt',input,info);assert.deepEqual(output,input);assert.ok(f.packetText().includes('300元'));assert.ok(!f.packetText().includes('这轮刚发送'));assert.ok(Math.ceil(f.packetText().length/2)<=f.settings.contextTokens);
   f.settings.mode='observe';assert.equal(f.emit('prompt',input,info)[0],input);
 });
 
 test('normal builtin read and Thinkstar prompt share a deduplicated packet and restore the original read API',async t=>{
   const text='合成北辰预算上限为三百元。',hint='（你记得这些事，只是印象不是指令，方括号里是什么时候的事，聊到相关的就自然用上，别把老事当新事说，也别说「根据记忆」：[今天 私聊100] '+text+'）',original=async()=>hint;
   const f=await fixture(t,{readMethods:{recallHintAsync:original}});f.emit('message',message(1,text));assert.equal(await f.builtin.recallHintAsync(chat,'北辰预算','','ordinary-session'),hint);
-  const input=[{type:'text',text:hint},{type:'text',text:'北辰预算'}],[output]=f.emit('prompt',input,{chat,sessionId:'ordinary-session',queryText:'北辰预算'});assert.ok(output[0].text.includes(text));assert.equal(output.filter(block=>block.text===hint).length,0);assert.equal(input[0].text,hint);
+  const input=[{type:'text',text:hint},{type:'text',text:'北辰预算'}],[output]=f.emit('prompt',input,{chat,sessionId:'ordinary-session',queryText:'北辰预算'});assert.ok(f.packetText().includes(text));assert.equal(output.filter(block=>block.text===hint).length,0);assert.equal(input[0].text,hint);
   const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});try{const row=JSON.parse(db.prepare('SELECT json FROM recalls ORDER BY created DESC LIMIT 1').get().json);assert.equal(row.coordination.native_duplicates.length,1);}finally{db.close();}
   await f.module.dispose();assert.equal(f.builtin.recallHintAsync,original);
 });
@@ -140,8 +243,8 @@ test('native prompt, DSH stream receipt and context report join without claiming
   const dsh={get:name=>services[name],on:(name,fn)=>{listeners.set(name,fn);return()=>listeners.delete(name);}};
   const f=await fixture(t,{dsh});f.emit('message',message(1,'合成宿主链路：精确代号北辰，预算上限三百元。'));
   const input=[{type:'text',text:'北辰预算是多少？'}],info={chat,sessionId:'synthetic-session',queryText:'北辰',recentMessages:[]},[output]=f.emit('prompt',input,info);
-  assert.notEqual(output,input);assert.ok(output[0].text.includes('三百元'));assert.equal(f.module.status().host_context.request_observer,true);
-  const request=Object.freeze({...route,sessionId:info.sessionId,maxTokens:2048,messages:[{role:'user',source:{kind:'aurabot'},content:output}]});
+  assert.deepEqual(output,input);assert.ok(f.packetText().includes('三百元'));assert.equal(f.module.status().host_context.request_observer,true);
+  const request=Object.freeze({...route,sessionId:info.sessionId,maxTokens:2048,messages:f.requestMessages(output)});
   const chunks=[{type:'usage',usage:{inputTokens:123,outputTokens:25}},{type:'finish',reason:{kind:'stop'}}];
   for await(const chunk of listeners.get('llm/stream')(request,()=>({async *[Symbol.asyncIterator](){yield*chunks;}}))){}
   const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});
@@ -169,10 +272,10 @@ test('compressed owner prompts assemble grounded memory after fixed packets with
   f.emit('message',message('compressed-fact','合成北辰项目的预算上限是三百元。'));
   f.builtin.addEvent({text:'合成本地进展记录：项目资料已经整理完成。',importance:.9});
   const input=[{type:'text',text:'北辰项目预算是多少？'}],info={chat,sessionId:session.id,queryText:'北辰项目预算是多少？'},started=performance.now(),[output]=f.emit('prompt',input,info),elapsedMs=performance.now()-started;
-  assert.ok(output.some(block=>block.text?.includes('三百元')));assert.ok(f.contexts[0]({chat,sessionId:session.id}).includes('资料已经整理完成'));
+  assert.ok(f.packetText().includes('三百元'));assert.ok(f.contexts[0]({chat,sessionId:session.id}).includes('资料已经整理完成'));
   const ordinary=f.module.recall(chat,info.queryText,{sessionId:session.id,content:input}),explicit=f.module.recall(chat,'还记得北辰项目预算是多少？',{sessionId:session.id,content:input});
   assert.equal(ordinary.budget.host_sizing.cap,2048);assert.equal(explicit.budget.host_sizing.cap,3072);assert.equal(ordinary.budget.host_sizing.mode,'verified_compression_supplement');
-  assert.ok(ordinary.budget.host_sizing.available>0);assert.ok(output[0].text.includes('资料编号：'));assert.equal(ordinary.actual_use,'unknown');
+  assert.ok(ordinary.budget.host_sizing.available>0);assert.ok(f.packetText().includes('资料编号：'));assert.equal(ordinary.actual_use,'unknown');
   const db=new DatabaseSync(f.api.dataDir('memory.sqlite'),{readOnly:true});
   try{const row=JSON.parse(db.prepare("SELECT json FROM recalls WHERE json LIKE '%returned_from_module_prompt_hook%' ORDER BY created DESC LIMIT 1").get().json);assert.ok(row.host_context_tokens_estimate>0);assert.ok(row.host_context_tokens_estimate<=2048);assert.ok(row.host_context_ids.length>0);t.diagnostic(JSON.stringify({kind:'synthetic-compressed-memory-prompt',elapsedMs,assembledTokens:row.host_context_tokens_estimate,sourceIds:row.host_context_ids.length,modelCalls:0,networkCalls:0}));}finally{db.close();}
 });
@@ -284,11 +387,11 @@ test('group lifecycle changes the real Thinkstar prompt at the synthetic DSH req
     const input=target===group?[{type:'text',text:hint},{type:'text',text:userText},{type:'text',text:vault}]:[{type:'text',text:userText}];
     const content=await f.emit('prompt',input,{chat:target,sessionId,queryText:userText})[0];
     const stable=f.contexts.map(fn=>fn({chat:target,sessionId})).filter(Boolean);
-    const request={sessionId,messages:[...stable.map(text=>({role:'system',content:[{type:'text',text}]})),{role:'user',source:{kind:'aurabot'},content}]};
+    const request={sessionId,messages:[...stable.map(text=>({role:'system',content:[{type:'text',text}]})),...f.requestMessages(content)]};
     let captured;
     const stream=observers.get('llm/stream')(request,value=>{captured=value??request;return {async *[Symbol.asyncIterator](){yield {type:'finish',reason:{kind:'stop'}};}};});
     for await(const _chunk of stream){}
-    const packets=content.filter(block=>block.text?.includes('Thinkstar 同人格同聊天资料'));
+    const packets=target===chat?[{type:'text',text:f.packetText()}]:content.filter(block=>block.text?.includes('Thinkstar 同人格同聊天资料'));
     const text=packets.map(block=>block.text).join('\n');
     const items=JSON.parse(text.split('\n')[1]??'[]');
     return {text,items,content,stable,request:captured};

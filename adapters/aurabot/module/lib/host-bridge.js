@@ -11,6 +11,8 @@ import { createMemorySeaHandler,ATLAS_STATIC,ATLAS_API_ROUTES } from '../../../.
 import { memoryCompatibility } from './memory-compat.js';
 import { HostModelClient } from './host-model-client.js';
 import { HostContextMonitor } from './host-context-monitor.js';
+import { createOwnerOutputGuard } from './owner-output-guard.js';
+import { createKnownOutputNotice } from './known-output-notice.js';
 import { HostEvaluation } from './host-evaluation.js';
 import { ContextCoordinator } from './context-coordinator.js';
 import { hostEmbedder,hostRerank } from './host-semantic.js';
@@ -57,19 +59,22 @@ export async function startThinkstar(api){
   const hostContext=new HostContextMonitor(api,{active:()=>available()&&settings().mode==='active',
     load:id=>{const row=runtime.store.sql('SELECT json FROM recalls WHERE id=?').get(id);return row?JSON.parse(row.json):null;},
     save:row=>runtime.store.recall(row),
-    valid:(row,chatId)=>allowedChat(chatId)&&row.scope===scopeId(context(chatId))&&row.context.every(item=>{const memory=runtime.store.getMemory(item.id);return memory&&memory.validity==='current'&&memory.layer!=='forgotten'&&allowedMemory(memory,chatId);}),
-    onCompletion:({row,prepared,text})=>{
+    valid:(row,chatId,prepared)=>allowedChat(chatId)&&row.scope===scopeId(context(chatId))&&row.context.every(item=>{const memory=runtime.store.getMemory(item.id);return memory&&memory.validity==='current'&&memory.layer!=='forgotten'&&allowedMemory(memory,chatId);})&&(prepared?.referenceVersions??[]).every(ref=>runtime.store.getMemory(ref.id)?.revision===ref.revision),
+    onCompletion:({row,prepared,text,receipt:requestReceipt})=>{
       if(!active||row.scope!==scopeId(context(prepared.chatId)))return;
       const turn=runtime.dialogue.get('dialogue_turns',row.id);if(!turn)return;
       const replyId='model-reply:'+row.id+':'+digest(text);
       const receipt=runtime.ingest({scope:row.scope,text,role:'assistant',command_id:replyId,source_id:replyId,provenance:{system:'aurabot',kind:'host_model_reply',speaker_id:'aurabot:bot',delivery_evidence:'completed_model_output_not_delivery'}});
-      runtime.dialogue.observeReply({scope:row.scope,text,source_id:receipt.source_id,stage:'completed_model_output_not_delivery',session_id:prepared.sessionId,turn_id:row.id});
+      runtime.dialogue.observeReply({scope:row.scope,text,source_id:receipt.source_id,stage:'completed_model_output_not_delivery',session_id:prepared.sessionId,turn_id:row.id,request_receipt_id:requestReceipt.id});
     }});
+  const ownerOutputGuard=createOwnerOutputGuard(api,{active:()=>available(),persona});
+  const inputContextChannel={protocol:'aurabot-input-context/v1',contributed:0,missing:0,rejected:0,last:null};
   const track=fn=>{
     if(!active)return Promise.reject(Object.assign(new Error('模块已停止。'),{code:'MODULE_STOPPED'}));
     const task=Promise.resolve().then(fn);pending.add(task);task.then(()=>pending.delete(task),()=>pending.delete(task));return task;
   };
   const noteError=error=>{lastError={at:Date.now(),code:error?.code??'HOST_OPERATION_FAILED'};try{if(!runtime.store.closed)runtime.dialogue.activity({id:'error:'+lastError.code,category:'error',title:'操作暂缓：'+lastError.code,status:'failed',at:lastError.at,detail:{code:lastError.code}});}catch{}try{api.log.warn('Thinkstar 操作暂缓：'+lastError.code);}catch{}};
+  const knownOutputNotice=createKnownOutputNotice(api,{active:()=>available(),persona,onError:noteError});
   reminderProjection=createReminderProjection(api,{runtime,active:()=>available()&&settings().mode==='active',persona,onError:noteError});
   const remembers=uid=>{
     if(api.isOwner(uid))return true;
@@ -260,12 +265,37 @@ export async function startThinkstar(api){
       const coordinated=coordinator.combine(result,content,{chatId:info.chat.chatId,sessionId:info.sessionId,query});runtime.store.recall(result);
       runtime.dialogue.prepared(result,{sessionId:info.sessionId,chatId:info.chat.chatId,input_source_ids:runtime.store.state(result.scope).source_refs.slice(-8)});
       const strategy=result.dialogue_strategy?.text??'';const text=[coordinated.text,strategy?`（本轮表达参考，资料编号：${result.id}）${strategy}`:''].filter(Boolean).join('\n');if(!text)return coordinated.content;
+      const referenceVersions=[...new Set([...(result.context??[]).map(item=>item.id),...(result.dialogue_strategy?.rule_ids??[])])].map(id=>({id,revision:runtime.store.getMemory(id)?.revision??null}));
+      const ownerPrivate=info.chat.kind==='private'&&api.isOwner(info.chat.userId??info.chat.chatId.slice(8))&&!hostContext.isIsolated(info.sessionId);
+      let inputContext=null;
+      if(ownerPrivate){
+        const capability=info.inputContext;
+        const supported=capability?.protocol===inputContextChannel.protocol&&typeof capability.inputId==='string'&&capability.inputId&&typeof capability.contribute==='function';
+        const boundPersona=persona(),chatId=info.chat.chatId,boundPacket=digest([result.context??[],result.dialogue_strategy??null,result.host_context_ids??[]]);
+        const isCurrent=()=>{
+          try{
+            if(!available()||settings().mode!=='active'||persona()!==boundPersona||!allowedChat(chatId))return false;
+            const stored=runtime.store.sql('SELECT json FROM recalls WHERE id=?').get(result.id),row=stored?JSON.parse(stored.json):null;
+            if(!row||row.scope!==result.scope||row.scope!==scopeId(context(chatId))||digest([row.context??[],row.dialogue_strategy??null,row.host_context_ids??[]])!==boundPacket||!referenceVersions.every(ref=>runtime.store.getMemory(ref.id)?.revision===ref.revision))return false;
+            const lifecycle=runtime.groupLifecycle(),ids=[...(row.context??[]).map(item=>item.id),...(row.dialogue_strategy?.rule_ids??[])];
+            if(!ids.every(id=>{const m=runtime.store.getMemory(id);return m&&m.validity==='current'&&m.layer!=='forgotten'&&allowedMemory(m,chatId)&&lifecycle.resolve(m).eligible;}))return false;
+            return (row.dialogue_strategy?.feedback_ids??[]).every(id=>{const feedback=runtime.dialogue.get('dialogue_feedback',id),turn=feedback&&runtime.dialogue.get('dialogue_turns',feedback.turn_id);return feedback?.status==='active'&&turn&&[feedback.source_ref,...turn.input_source_ids].every(ref=>{const source=runtime.store.getSource(ref);return source&&sourceAllowed(source,chatId)&&lifecycle.sourceFull(source);});});
+          }catch{return false;}
+        };
+        let contributed=false;
+        if(supported)try{contributed=capability.contribute({packetId:result.id,text,isCurrent})===true;}catch{contributed=false;}
+        const state=contributed?'contributed':supported?'rejected':'missing';
+        inputContextChannel[state]++;inputContextChannel.last={at:Date.now(),state,input_id:supported?capability.inputId:null,packet_id:result.id};
+        if(contributed)inputContext={protocol:inputContextChannel.protocol,inputId:capability.inputId,packetId:result.id,sectionName:`aurabot-input-context:${capability.inputId}:${result.id}`,textHash:digest(text)};
+        result.input_context={protocol:inputContextChannel.protocol,state,input_id:inputContext?.inputId??null,packet_id:result.id,section_name:inputContext?.sectionName??null,text_hash:digest(text),reference_versions:referenceVersions};
+        if(!contributed){result.request_inclusion=state==='missing'?'held_missing_input_context_channel':'held_rejected_input_context_channel';runtime.store.recall(result);return coordinated.content;}
+      }
       const run=runtime.beginRun(result.scope,'host_context',{retrieval_run_id:result.run_id,session_id:cleanId(info.sessionId),stage:'module_hook_only',final_request_verified:false});
       runtime.event(run,'U','W2','为宿主准备同范围记忆上下文',{output:result.host_context_ids});
       runtime.event(run,'W2','W4','在 prompt 钩子返回记忆资料；最终模型使用未知',{output:result.host_context_ids,extra:{actual_use:'unknown',host_window_known:false}});runtime.endRun(run);
       result.request_inclusion='returned_from_module_prompt_hook';runtime.store.recall(result);
-      hostContext.prepare(result,{sessionId:info.sessionId,chatId:info.chat.chatId,text});
-      return [{type:'text',text},...coordinated.content];
+      hostContext.prepare(result,{sessionId:info.sessionId,chatId:info.chat.chatId,text,inputContext,referenceVersions});
+      return inputContext?coordinated.content:[{type:'text',text},...coordinated.content];
     }catch(error){noteError(error);return content;}
   }
   const promptCache=new Map();
@@ -279,7 +309,10 @@ export async function startThinkstar(api){
     if(!canVector&&!canRerank)return buildPrompt(content,info);
     const lifecycle=runtime.groupLifecycle(),groupPolicy=lifecycle.enabled(scope);
     const ruleSignature=()=>digest(runtime.resolveRules(scope,query).map(m=>[m.id,m.revision])),rulesAtPreparation=ruleSignature();
-    const key=digest([scope,info.sessionId,query,content,runtime.configVersion,runtime.store.state(scope).revision,rulesAtPreparation]),cached=groupPolicy?null:promptCache.get(key);
+    // Prepared output owns an input capability. It cannot be borrowed by another
+    // queued/steered input, even when their query and session are identical.
+    const inputBound=info.chat.kind==='private'&&api.isOwner(info.chat.userId??info.chat.chatId.slice(8))&&!hostContext.isIsolated(info.sessionId);
+    const key=digest([scope,info.sessionId,query,content,runtime.configVersion,runtime.store.state(scope).revision,rulesAtPreparation]),cached=groupPolicy||inputBound?null:promptCache.get(key);
     if(cached&&Date.now()-cached.at<1500)return cached.task.then(output=>{
       if(!available()||!allowedChat(info.chat.chatId)||scope!==scopeId(context(info.chat.chatId)))return content;
       if(ruleSignature()!==rulesAtPreparation)return buildPrompt(content,info);
@@ -296,7 +329,7 @@ export async function startThinkstar(api){
       if(!active||persona()!==boundPersona||!allowedChat(info.chat.chatId))return content;
       return buildPrompt(content,info,runtime.configVersion===configVersion?extra:{});
     }).catch(error=>{noteError(error);return content;});
-    if(!groupPolicy)promptCache.set(key,{at:Date.now(),task});while(promptCache.size>32)promptCache.delete(promptCache.keys().next().value);return task;
+    if(!groupPolicy&&!inputBound)promptCache.set(key,{at:Date.now(),task});while(promptCache.size>32)promptCache.delete(promptCache.keys().next().value);return task;
   }
   function tick(){
     selfActions.refresh();
@@ -318,7 +351,7 @@ export async function startThinkstar(api){
     const check=rows=>Array.isArray(rows)&&rows.length===2&&!rows.some(row=>row.id==='thinkstar-probe-expired')&&rows.some(row=>row.id==='thinkstar-probe-protected')&&rows.some(row=>row.id==='thinkstar-probe-private');
     return {ok:check(own)&&check(native)&&check(vault),thinkstar:check(own),native_memory:check(native),history_vault:check(vault),coverage:runtime.externalGroupCoverage(),synthetic_only:true,model_calls:0,qq_sends:0,memory_records_written:0};
   }
-  function status(){if(!active)return {ok:false,module:MODULE,state:'stopped'};return {ok:true,module:MODULE,version:manifest.version,mode:settings().mode,master_enabled:settings().masterEnabled!==false,night_reflection_enabled:settings().nightReflectionEnabled===true&&settings().mode==='active',reading_evidence_review:readingReview,note_evidence_review:noteReview,stats:runtime.store.stats(),archive:runtime.archive.stats(),native_preparation:{policy:nativePolicy.status(),coverage:runtime.externalGroupCoverage()},compatibility:compat.status(),integration,host_context:hostContext.status(),last_error:lastError,model:client.status(),model_asset_installed:existsSync(api.dataDir('assets','blue-maid-starry.glb')),atlas_url:BASE+'/',builtin_memory_running:api.has('memory')};}
+  function status(){if(!active)return {ok:false,module:MODULE,state:'stopped'};return {ok:true,module:MODULE,version:manifest.version,mode:settings().mode,master_enabled:settings().masterEnabled!==false,night_reflection_enabled:settings().nightReflectionEnabled===true&&settings().mode==='active',reading_evidence_review:readingReview,note_evidence_review:noteReview,stats:runtime.store.stats(),archive:runtime.archive.stats(),native_preparation:{policy:nativePolicy.status(),coverage:runtime.externalGroupCoverage()},compatibility:compat.status(),integration,host_context:hostContext.status(),owner_input_context:{...inputContextChannel,last:inputContextChannel.last?{...inputContextChannel.last}:null},owner_output_guard:ownerOutputGuard.status(),known_output_notice:knownOutputNotice.status(),last_error:lastError,model:client.status(),model_asset_installed:existsSync(api.dataDir('assets','blue-maid-starry.glb')),atlas_url:BASE+'/',builtin_memory_running:api.has('memory')};}
   const evaluationService=new HostEvaluation(api,{runtime,monitor:hostContext,prompt,contextFor,allowedChat,sourceAllowed,signal:client.abort.signal,captureSnapshot:(name,args,text)=>coordinator.observe(name,args,text),
     productionObservation:()=>({mode:settings().mode,since:coordinationSince,prepared:runtime.store.sql("SELECT count(*) n,sum(CASE WHEN created>=? THEN 1 ELSE 0 END) recent FROM recalls WHERE json_extract(json,'$.evaluation.id') IS NULL AND json_extract(json,'$.request_inclusion') IN ('returned_from_module_prompt_hook','observed_at_dsh_llm_boundary')").get(coordinationSince),receipts:runtime.store.sql("SELECT count(*) n FROM recalls r,json_each(r.json,'$.host_receipts') h WHERE json_extract(r.json,'$.evaluation.id') IS NULL AND coalesce(json_extract(h.value,'$.isolated_evaluation'),0)!=1").get().n,actual_use:'not_independently_observable'}),
     loadRecall:id=>{const row=runtime.store.sql('SELECT json FROM recalls WHERE id=?').get(id);return row?JSON.parse(row.json):null;},latestRecall:scope=>runtime.store.recalls(scope,1)[0]});
@@ -344,7 +377,7 @@ export async function startThinkstar(api){
     chatImpression:chat=>{const chatId=cleanId(chat?.chatId);if(!allowedChat(chatId))return null;return runtime.directory({scope:runtime.addScope(context(chatId)).id,region:'M4'});},
     associate:({chat,id}={})=>{const chatId=cleanId(chat?.chatId),scope=scopeId(context(chatId));if(!allowedChat(chatId)||!allowedMemory(runtime.memory(id,scope),chatId))fail('该范围没有可用记忆。');const result=runtime.associate({scope,id});return {...result,items:result.items.filter(item=>allowedMemory(runtime.memory(item.id,scope),chatId))};},
     async dispose(){
-      if(closing)return closing;active=false;selfActions.stop();stopActivity();hostContext.stop();const reminderClosing=reminderProjection.dispose();compat.detach();client.stop();runtime.semantic.stop();promptCache.clear();runtime.live.enabled=false;
+      if(closing)return closing;active=false;selfActions.stop();stopActivity();hostContext.stop();ownerOutputGuard.stop();knownOutputNotice.stop();const reminderClosing=reminderProjection.dispose();compat.detach();client.stop();runtime.semantic.stop();promptCache.clear();runtime.live.enabled=false;
       closing=(async()=>{await reminderClosing;await Promise.allSettled([...pending]);runtime.close();if(registry.get(file)===exports)registry.delete(file);})();return closing;
     },
   };
@@ -354,6 +387,10 @@ export async function startThinkstar(api){
     if(available()&&settings().mode==='active')try{const review=runtime.selfReflection.reviewMissingNoteEvidence({limit:100});noteReview={status:review.status,scanned:review.scanned,updated_rows:review.updated_rows,updated_actions:review.updated_actions,has_more:review.has_more};}catch(error){noteError(error);}
     api.onDispose(()=>exports.dispose());
     hostContext.start();
+    // Cordis waterfalls run in registration order: the guard must be inside the learning observer.
+    ownerOutputGuard.start();
+    void knownOutputNotice.start();
+    api.route('/maintenance/owner-session-recovery',req=>{if(req.method!=='POST')fail('请使用 POST');return knownOutputNotice.start();},{access:'panel'});
     stopActivity=observeHostActivity(api,{runtime,active:()=>available(),allowedChat,persona});
     runtime.dialogue.activity({id:'module-start:'+manifest.version,category:'status',title:'Thinkstar '+manifest.version+' 已启动',detail:{version:manifest.version,embedding:embedding.embed?'local_available':embedding.error,background:'view_only_pause'}});
     api.on('message',onMessage);api.on('chat/log',onJournal);api.on('activity',onActivity);api.on('send',onSend);api.on('prompt',prompt);

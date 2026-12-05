@@ -107,13 +107,17 @@ export class LifeEngine {
   get l(){return this.bridge.data.life;}
   get cfg(){return {...defaults,...this.settings(),...this.l.controls};}
   change(fn){return this.bridge.change(d=>fn(d.life,d));}
+  changeFields(fields,fn){return typeof this.bridge.changeLife==='function'?this.bridge.changeLife(fields,fn):this.change(fn);}
   syncSharingPolicy(now=this.clock()){
     const settingsSharing=!!({...defaults,...this.settings()}.sharing),p=this.l.sharingPolicy;
     const settingsChanged=validSharingPolicy(p)&&typeof p.settingsSharing==='boolean'&&p.settingsSharing!==settingsSharing;
     const sharing=settingsChanged?settingsSharing:effectiveSharing(this.l,settingsSharing);
+    // Delivery awaits retain live outbox row references. Reconcile in place only
+    // when this existing guard finds a real policy/TTL change.
     if(!validSharingPolicy(p)||p.settingsSharing!==settingsSharing||p.sharing!==sharing||this.l.outbox.some(o=>isUnsubmittedShare(o)&&(!sharing||!shareTimeKnown(o,now)||now-o.at>=shareTtlMs)))this.change(l=>reconcileSharingPolicy(l,settingsSharing,now));
   }
-  blocked(reason){if(this.l.blocked!==reason)this.change(l=>{l.blocked=reason;});}
+  blocked(reason){if(this.l.blocked!==reason)this.changeFields(['blocked'],l=>{l.blocked=reason;});}
+  admission(value){if(JSON.stringify(this.l.admission)!==JSON.stringify(value))this.changeFields(['admission'],l=>{l.admission=value;});}
   nativeOwnerMessage(session,event,chatId){
     if(this.closed||!this.authorized())return;
     const source=nativeOwnerPurposeSource(session,event,{identity:this.identity(),chatId,now:this.clock()});if(!source)return;
@@ -238,7 +242,7 @@ export class LifeEngine {
     }
     if(!chosen){
       const denied=firstBlocked||{reason:'',nextAllowedAt:0};this.blocked(denied.reason);
-      this.change(l=>{l.admission={reason:denied.reason,nextAllowedAt:denied.nextAllowedAt||0};});return;
+      this.admission({reason:denied.reason,nextAllowedAt:denied.nextAllowedAt||0});return;
     }
     const rawGroup=chosen.group?.length?chosen.group:[chosen];
     const group=(chosen.kind==='recovery'?[chosen,...(chosen.group||[])]:rawGroup).slice(0,8);
@@ -255,7 +259,7 @@ export class LifeEngine {
     catch(error){this.blocked('启动预检受阻：'+clean(error.message));return;}
     if(this.closed||this.lock||this.l.round||this.l.externalPending||this.l.revision!==round.revision)return;
     const check=admission(this.l,chosen,c,{now:this.clock(),estimate:prepared.estimate,costSummary:costSummary(this.l,this.clock())});
-    if(!check.allowed){this.blocked(check.reason);this.change(l=>{l.admission={reason:check.reason,nextAllowedAt:check.nextAllowedAt||0,estimate:prepared.estimate};});return;}
+    if(!check.allowed){this.blocked(check.reason);this.admission({reason:check.reason,nextAllowedAt:check.nextAllowedAt||0,estimate:prepared.estimate});return;}
     this.change(l=>{
       const reservation=reserveRound(l,chosen,c,{now:this.clock(),roundId:round.id,estimate:prepared.estimate,costSummary:costSummary(l,this.clock())});
       round.startedAt=reservation.allowed.now;round.windowId=prepared.windowKey||l.contextWindow?.key||null;round.estimate=prepared.estimate;

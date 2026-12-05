@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {appendFileSync,readFileSync,writeFileSync,renameSync,existsSync} from 'node:fs';
-import {applyExistingPlan,existingImageProof,maybeAutoTextPlan,createEngineProbe} from './existing-engine.mjs';
+import {applyExistingPlan,existingImageProof,maybeAutoTextPlan,createEngineProbe,resolveExistingEngineOrigin} from './existing-engine.mjs';
 const hash=v=>createHash('sha256').update(typeof v==='string'?v:JSON.stringify(v)).digest('hex');
 const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
 function imageIdentity(b){const copy=structuredClone(b);if(copy.attachment)delete copy.attachment.name;return canonical(copy);}
@@ -80,7 +80,7 @@ export function planContextGovernance(events,{sessionId,chatId,persona,retainTur
  const edits=[...mutes.values()].map(({event,message,reason})=>({start:event.seq,end:event.seq,sources:[event.seq],message,type:event.type,data:event.type==='user/message'?message:{...event.data,message},reason})).concat(ranges.map(r=>({...r,type:'user/message',data:r.message,reason:r.message.source.reason}))).sort((a,b)=>a.start-b.start);
  return {edits,stats};
 }
-export function installMemoContextDedup(api,cfg,{engineProbe=createEngineProbe()}={}){
+export function installMemoContextDedup(api,cfg,{engineProbe=createEngineProbe(),resolveEngineOrigin=value=>resolveExistingEngineOrigin(api,value)}={}){
  let closed=false,prepared=0,last=null;const requests=[],offs=[];const service=n=>{try{return api.dsh?.get?.(n);}catch{return null;}};
  const chatOf=sid=>api.core.hub.chatOfSession(sid)||'',owner=()=>String(api.config().ownerQQ||''),persona=()=>String(api.config().persona?.current||'default');
  const isTarget=sid=>chatOf(sid)==='private:'+owner();
@@ -89,18 +89,22 @@ export function installMemoContextDedup(api,cfg,{engineProbe=createEngineProbe()
   const sid=agent?.session?.id;if(closed||!sid||!isTarget(sid)||cfg().contextDedupEnabled===false)return {held:'disabled-or-not-owner'};
   const query=service('sessionQuery');if(!query?.readSurface)return {held:'supported-sessionQuery-unavailable'};
   const scope={sessionId:sid,chatId:chatOf(sid),persona:persona()},existing=cfg().contextEngine!=='host';
-  const readiness=existing?await engineProbe(cfg().contextCompressionOrigin):null;
+  const engineOrigin=existing?await resolveEngineOrigin(cfg().contextCompressionOrigin):null;
+  if(existing&&!engineOrigin.origin){last={sessionId:sid,...engineOrigin,applied:false};return last;}
+  // Pin one verified local origin across this preparation, including any existing plan transaction.
+  const engineCfg=existing?()=>({...cfg(),contextCompressionOrigin:engineOrigin.origin}):cfg;
+  const readiness=existing?await engineProbe(engineOrigin.origin):null;
   if(existing&&!readiness.ok){last={sessionId:sid,...readiness,applied:false};return last;}
-  const engineResult=existing?await applyExistingPlan(api,cfg,{...scope,apply}):null;
-  const imagesAllowed=cfg().contextImagesEnabled!==false&&(!existing||await existingImageProof(api,cfg,scope,{manifest:readiness.manifest}));
+  const engineResult=existing?await applyExistingPlan(api,engineCfg,{...scope,apply}):null;
+  const imagesAllowed=cfg().contextImagesEnabled!==false&&(!existing||await existingImageProof(api,engineCfg,scope,{manifest:readiness.manifest}));
   const [snapshot,raw]=await Promise.all([query.readSurface(sid),query.readSession(sid)]),cut=agent.session.seq;
   if(raw.events.at(-1)?.seq!==snapshot.capturedThroughSeq)throw Error('会话读取期间已变化，保留本次原文');
   const events=[...snapshot.events,...raw.events.filter(e=>e.type==='turn/start'||e.type==='turn/end')].sort((a,b)=>a.seq-b.seq);
-  const automaticText=existing?await maybeAutoTextPlan(api,cfg,{scope,sourceEvents:events,apply}):null;
+  const automaticText=existing?await maybeAutoTextPlan(api,engineCfg,{scope,sourceEvents:events,apply}):null;
   const plan=planContextGovernance(events,{...scope,retainTurns:cfg().contextRetainTurns??8,memo:!existing&&cfg().contextMemoEnabled!==false,images:imagesAllowed,tools:!existing&&cfg().contextToolsEnabled!==false});
   if(existing){plan.edits=plan.edits.filter(edit=>edit.type==='user/message');plan.stats.imageBlocks=plan.edits.reduce((n,edit)=>{const original=snapshot.events.find(e=>e.seq===edit.start);return n+(message(original).content.filter(b=>b.type==='image').length-edit.message.content.filter(b=>b.type==='image').length);},0);}
   if(existing)for(const edit of plan.edits){const original=snapshot.events.find(e=>e.seq===edit.start);const m=message(original);edit.message.source=m.source;edit.data=edit.type==='user/message'?edit.message:{...original.data,message:edit.message};}
-  const receipt={at:Date.now(),sessionId:sid,scope:hash([persona(),chatOf(sid)]),capturedThroughSeq:snapshot.capturedThroughSeq,engine:engineResult,automaticText,imagesCompatibilityVerified:imagesAllowed,stats:plan.stats,edits:plan.edits.length,applied:false};
+  const receipt={at:Date.now(),sessionId:sid,scope:hash([persona(),chatOf(sid)]),capturedThroughSeq:snapshot.capturedThroughSeq,engineOrigin:engineOrigin?.origin,engineOriginSource:engineOrigin?.source,engine:engineResult,automaticText,imagesCompatibilityVerified:imagesAllowed,stats:plan.stats,edits:plan.edits.length,applied:false};
   if(closed||cfg().contextDedupEnabled===false)return {...receipt,held:'closed-before-commit'};
   if(apply&&plan.edits.length){
    if(snapshot.capturedThroughSeq!==cut-1||agent.session.seq!==cut)throw Error('上下文已变化，延后到下一次请求');

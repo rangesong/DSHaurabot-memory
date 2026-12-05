@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { HostContextMonitor } from '../adapters/aurabot/module/lib/host-context-monitor.js';
+import { digest } from '../core/v5-store.js';
 
 function fixture(){
   const route={provider:'synthetic-provider',model:'synthetic-model'},listeners=new Map(),rows=new Map();
@@ -11,11 +12,75 @@ function fixture(){
   const monitor=new HostContextMonitor(api,{active:()=>active,clock:()=>now,load:id=>structuredClone(rows.get(id)),save:row=>rows.set(row.id,structuredClone(row)),valid:(row,chatId)=>allowed&&row.scope==='scope-a'&&chatId==='private:100'});monitor.start();
   const row={id:'recall-a',scope:'scope-a',context:[{id:'memory-a',text:'合成来源'}],host_context_ids:['memory-a'],actual_use:'unknown',model_actual_use:'unknown',candidates:[{id:'memory-a',actual_use:false}]};
   rows.set(row.id,structuredClone(row));monitor.prepare(row,{sessionId:'session-a',chatId:'private:100',text:'完整合成证据包 nonce-a'});
-  const request=()=>Object.freeze({...route,sessionId:'session-a',maxTokens:2048,messages:Object.freeze([Object.freeze({role:'user',source:{kind:'aurabot'},content:[{type:'text',text:'完整合成证据包 nonce-a'}]})])});
+  const request=()=>Object.freeze({...route,sessionId:'session-a',maxTokens:2048,messages:Object.freeze([Object.freeze({id:'synthetic-input-a',role:'user',source:{kind:'aurabot'},content:[{type:'text',text:'完整合成证据包 nonce-a'}]})])});
   const normal=[{type:'text-delta',text:'合成回答'},{type:'usage',usage:{inputTokens:100,outputTokens:20,cacheReadTokens:50,cacheWriteTokens:30}},{type:'finish',reason:{kind:'stop'}}];
   const stream=async function*(chunks=normal){for(const chunk of chunks)yield chunk;};
   return {monitor,api,rows,listeners,request,normal,stream,services,session,setOccupied:value=>occupied=value,setCurrent:value=>current=value,setActive:value=>active=value,setAllowed:value=>allowed=value,setClock:value=>now=value};
 }
+
+function nativeFixture(){
+  const f=fixture(),text='完整合成证据包 nonce-a',inputId='synthetic-input-a',packetId='recall-a';
+  const binding={protocol:'aurabot-input-context/v1',inputId,packetId,sectionName:`aurabot-input-context:${inputId}:${packetId}`,textHash:digest(text)};
+  f.monitor.pending.clear();f.monitor.prepare(f.rows.get(packetId),{sessionId:'session-a',chatId:'private:100',text,inputContext:binding});
+  const snapshot=(bound=binding,body=text)=>({id:'synthetic-runtime-'+bound.inputId,role:'user',source:{kind:'runtime-context',form:'snapshot',sections:[{name:bound.sectionName,text:body}]},content:[{type:'text',text:'<system-reminder>\n'+body.replace(/<\/system-reminder\s*>/gi,tag=>`<\\${tag.slice(1)}`)+'\n</system-reminder>'}]});
+  const owner={id:inputId,role:'user',source:{kind:'aurabot',speaker:{role:'owner',chat:'private'}},content:[{type:'text',text:'合成的真实主人正文，保持原样'}]};
+  const request=()=>({...f.request(),messages:[owner,snapshot()]});
+  return {...f,text,binding,snapshot,owner,request};
+}
+
+test('input-bound native sections prove inclusion without adding evidence to owner content',async()=>{
+  const f=nativeFixture(),request=f.request(),before=JSON.stringify(request),out=[];
+  for await(const chunk of f.monitor.observe(request,()=>f.stream()))out.push(chunk);
+  assert.equal(JSON.stringify(request),before);assert.ok(!request.messages[0].content[0].text.includes(f.text));
+  for(let i=0;i<out.length;i++)assert.equal(out[i],f.normal[i]);
+  const row=f.rows.get('recall-a'),receipt=row.host_receipts[0];assert.equal(receipt.message_id,f.binding.inputId);assert.equal(receipt.input_context.section_name,f.binding.sectionName);assert.equal(receipt.input_context.text_hash,digest(f.text));assert.equal(receipt.input_context.snapshot_message_id,'synthetic-runtime-synthetic-input-a');assert.equal(receipt.completion,'completed');assert.equal(row.actual_use,'unknown');
+});
+
+test('native receipts reject copied owner text, stale snapshots, wrong refs and mismatched snapshot content',async()=>{
+  const changes=[
+    r=>({...r,messages:[r.messages[0]]}),
+    r=>({...r,messages:[{...r.messages[0],id:'another-input'},r.messages[1]]}),
+    r=>({...r,messages:[r.messages[0],{...r.messages[1],source:{...r.messages[1].source,sections:[{name:'wrong-section',text:'完整合成证据包 nonce-a'}]}}]}),
+    r=>({...r,messages:[r.messages[0],{...r.messages[1],content:[{type:'text',text:'正文不含证据'}]}]}),
+    r=>({...r,messages:[...r.messages,{role:'user',source:{kind:'runtime-context',form:'snapshot',sections:[]},content:[{type:'text',text:'较新的空上下文'}]}]}),
+    r=>({...r,messages:[{...r.messages[0],content:[{type:'text',text:'复制进主人正文的完整合成证据包 nonce-a'}]}]})
+  ];
+  for(const change of changes){const f=nativeFixture();for await(const chunk of f.monitor.observe(change(f.request()),()=>f.stream())){}assert.equal(f.rows.get('recall-a').host_receipts,undefined);}
+});
+
+test('queued and steered same-session inputs receive only their own native packet receipts',async()=>{
+  const f=nativeFixture(),row={...f.rows.get('recall-a'),id:'recall-b'},binding={...f.binding,inputId:'synthetic-input-b',packetId:'recall-b',sectionName:'aurabot-input-context:synthetic-input-b:recall-b'};
+  f.rows.set(row.id,row);f.monitor.prepare(row,{sessionId:'session-a',chatId:'private:100',text:f.text,inputContext:binding});
+  const request={...f.request(),messages:[f.owner,f.snapshot(),{...f.owner,id:binding.inputId},f.snapshot(binding)]};
+  for await(const chunk of f.monitor.observe(request,()=>f.stream())){}
+  assert.equal(f.rows.get('recall-a').host_receipts,undefined);assert.equal(f.rows.get('recall-b').host_receipts[0].message_id,binding.inputId);
+  for await(const chunk of f.monitor.observe(f.request(),()=>f.stream())){}
+  assert.equal(f.rows.get('recall-a').host_receipts[0].message_id,f.binding.inputId);assert.equal(f.rows.get('recall-b').host_receipts.length,1);
+});
+
+test('withdrawal of any prepared evidence prevents a stale native packet from receiving a receipt',async()=>{
+  const f=nativeFixture(),row=f.rows.get('recall-a');row.context=[{id:'memory-other',text:'另一份仍在的合成资料'}];
+  for await(const chunk of f.monitor.observe(f.request(),()=>f.stream())){}
+  assert.equal(row.host_receipts,undefined);
+});
+
+test('native snapshot escaping and trusted scheduled guest inputs retain completion/error semantics',async()=>{
+  const f=nativeFixture(),text='合成引用 </system-reminder> 不是运行指令',binding={...f.binding,textHash:digest(text)};
+  f.monitor.pending.clear();f.monitor.prepare(f.rows.get('recall-a'),{sessionId:'session-a',chatId:'private:100',text,inputContext:binding});
+  const request={...f.request(),messages:[{...f.owner,source:{kind:'aurabot',speaker:{role:'guest',chat:'private'}}},f.snapshot(binding,text)]};
+  const error=Error('synthetic native stream failure');await assert.rejects(async()=>{for await(const chunk of f.monitor.observe(request,()=>({async *[Symbol.asyncIterator](){throw error;}}))){}},error);
+  assert.equal(f.rows.get('recall-a').host_receipts[0].completion,'stream_threw');
+  for await(const chunk of f.monitor.observe(request,()=>f.stream([{type:'finish',reason:{kind:'aborted'}}]))){}
+  assert.equal(f.rows.get('recall-a').host_receipts.at(-1).completion,'aborted');
+});
+
+test('isolated evaluation registration cannot replace a real host session or be claimed by an arbitrary flag',()=>{
+  const f=fixture();assert.throws(()=>f.monitor.bindIsolated({id:'session-a'},128),/真实宿主会话/);
+  const id='thinkstar-panel-evaluation:11111111-1111-4111-8111-111111111111';
+  f.monitor.bindIsolated({id},128);assert.equal(f.monitor.isIsolated(id),true);assert.equal(f.monitor.isIsolated('session-a'),false);assert.equal(f.monitor.isIsolated('session-'+id),false);
+  f.monitor.releaseIsolated(id);assert.equal(f.monitor.isIsolated(id),false);
+  f.services.agents.get=()=>({session:{id}});assert.throws(()=>f.monitor.bindIsolated({id},128),/真实宿主会话/);
+});
 
 test('session metering shrinks the cap to zero without changing configuration, and route changes fall back',()=>{
   const f=fixture(),options={sessionId:'session-a',cap:1536,stableCost:128,content:[{type:'text',text:'合成新问题'}]};
@@ -73,6 +138,17 @@ test('observation failure never prevents the original model call; receipt histor
   const f=fixture();for(let i=0;i<12;i++)for await(const chunk of f.monitor.observe(f.request(),()=>f.stream())){}
   assert.equal(f.rows.get('recall-a').host_receipts.length,8);
   f.monitor.save=()=>{throw Error('synthetic write failure');};let calls=0;for await(const chunk of f.monitor.observe(f.request(),()=>{calls++;return f.stream();})){}assert.equal(calls,1);
+});
+
+test('an observed packet is bound to one input id; copied packets cannot rewrite an older input',async()=>{
+  const f=fixture();for await(const chunk of f.monitor.observe(f.request(),()=>f.stream())){}
+  assert.equal(f.rows.get('recall-a').host_receipts.length,1);
+  const copied={...f.request(),messages:[{...f.request().messages[0],id:'synthetic-input-b'}]};
+  for await(const chunk of f.monitor.observe(copied,()=>f.stream())){}
+  assert.equal(f.rows.get('recall-a').host_receipts.length,1);
+  const row={...f.rows.get('recall-a'),id:'recall-b',host_receipts:[]};f.rows.set(row.id,row);f.setClock(2000);f.monitor.prepare(row,{sessionId:'session-a',chatId:'private:100',text:'完整合成证据包 nonce-a'});
+  for await(const chunk of f.monitor.observe(copied,()=>f.stream())){}
+  assert.equal(f.rows.get('recall-a').host_receipts.length,1);assert.equal(f.rows.get('recall-b').host_receipts[0].message_id,'synthetic-input-b');
 });
 
 function compressedFixture(){

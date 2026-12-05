@@ -2,6 +2,23 @@ import fs from 'node:fs';import {createHash} from 'node:crypto';
 const hash=s=>createHash('sha256').update(s).digest('hex');
 function localOrigin(value){const u=new URL(value);if(u.protocol!=='http:'||!['127.0.0.1','localhost','[::1]'].includes(u.hostname)||u.username||u.password||u.pathname!=='/'||u.search||u.hash)throw Error('压缩引擎地址必须是无凭据的本机 HTTP origin');return u.origin;}
 const readJson=(file,fallback)=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):fallback;
+/** Resolve only the running native plugin's local discovery route, never a model endpoint. */
+export async function resolveExistingEngineOrigin(api,fallback,{fetcher=fetch,timeoutMs=350}={}){
+ const configured=()=>({origin:localOrigin(fallback),source:'configured-fallback'});
+ let port;try{port=Number(api.dsh?.get?.('webServer')?.port);}catch{}
+ if(!Number.isSafeInteger(port)||port<=0||port>65535)return configured();
+ const host='http://127.0.0.1:'+port,controller=new AbortController();let timer;
+ try{
+  const result=await Promise.race([
+   (async()=>{const response=await fetcher(host+'/bili/origin',{signal:controller.signal,redirect:'error'});if(response.status===404)return {legacy:true};if(!response.ok)throw Error('native discovery unavailable');return {value:await response.json()};})(),
+   new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(Error('native discovery deadline'));},timeoutMs);}),
+  ]);
+  if(result.legacy)return configured();
+  const value=result.value,origin=value?.relay===true&&value.origin===null?host:localOrigin(value?.origin);
+  return {origin,source:'active-native'};
+ }catch{return {held:'active-engine-origin-unavailable'};}
+ finally{clearTimeout(timer);controller.abort();}
+}
 // Only the read-only manifest probe races a short deadline. No mutation or
 // source projection is started until it succeeds; failed engines cool down.
 export function createEngineProbe({fetcher=fetch,now=Date.now,timeoutMs=350,retryAfterMs=60000}={}){

@@ -6,6 +6,7 @@ import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 import {PROFILE_LIFECYCLE_PATCH,PROFILE_PANEL_PATCH,patchProfileLifecycle,patchProfilePanel} from '../scripts/lib/profile-lifecycle-patch.js';
 import {testRuntimeRoot} from '../scripts/lib/test-workspace.js';
+import {ownerShortContextBaseline} from './helpers/owner-short-context-baseline.js';
 
 const nativeRoot=path.join(process.env.THINKSTAR_NATIVE_MODULES_ROOT||'D:/DSH/plugins-data/aurabot/modules','memory');
 const available=fs.existsSync(path.join(nativeRoot,'memory.js'));
@@ -21,7 +22,7 @@ function deferred(){let resolve,reject;const promise=new Promise((a,b)=>{resolve
 async function fixture(t,{state:input=initial(),respond,compress=false,extractIdleMinutes=0,defer=false}={}){
   t.mock.timers.enable({apis:['Date'],now:NOW});
   const folder=fs.mkdtempSync(path.join(testRuntimeRoot(null),'native-profile-'));
-  const before=fs.readFileSync(path.join(nativeRoot,'memory.js'),'utf8');
+  const before=ownerShortContextBaseline(fs.readFileSync(path.join(nativeRoot,'memory.js'),'utf8'));
   const patched=patchProfileLifecycle(before,{version:PROFILE_LIFECYCLE_PATCH.version});
   assert.equal(hash(patched.source),PROFILE_LIFECYCLE_PATCH.after_sha256,'exercise the exact reviewed production patch');
   fs.writeFileSync(path.join(folder,'memory.js'),patched.source);
@@ -51,7 +52,7 @@ async function fixture(t,{state:input=initial(),respond,compress=false,extractId
 }
 
 test('reviewed lifecycle source is hash constrained and idempotent',options,()=>{
-  const source=fs.readFileSync(path.join(nativeRoot,'memory.js'),'utf8'),one=patchProfileLifecycle(source,{version:PROFILE_LIFECYCLE_PATCH.version});
+  const source=ownerShortContextBaseline(fs.readFileSync(path.join(nativeRoot,'memory.js'),'utf8')),one=patchProfileLifecycle(source,{version:PROFILE_LIFECYCLE_PATCH.version});
   assert.equal(hash(one.source),PROFILE_LIFECYCLE_PATCH.after_sha256);
   assert.equal(patchProfileLifecycle(one.source,{version:PROFILE_LIFECYCLE_PATCH.version}).receipt.unchanged,true);
   assert.throws(()=>patchProfileLifecycle(source+'\n',{version:PROFILE_LIFECYCLE_PATCH.version}),/hash/i);

@@ -22,8 +22,10 @@ export function observeHostActivity(api,{runtime,active,allowedChat,persona}){
         if(event.type==='turn/end'&&data.reason?.kind==='completed'){
           const answer=answers.get(sessionId);answers.delete(sessionId);if(!answer?.text||answer.persona!==persona()||answer.turn!==data.turn)return;
           if(!lifecycle?.dialogue_id||lifecycle.persona!==persona()||lifecycle.host_turn_id!==data.turn)return;
-          const turn=runtime.dialogue.get('dialogue_turns',lifecycle.dialogue_id);if(!runtime.dialogue.validTurn(turn)||turn.scope!==scope||turn.host_turn_id!==String(data.turn))return;
-          let sourceId=turn.reply===answer.text?turn.reply_source_id:null;
+          const turn=runtime.dialogue.completedReplyTurn({scope,session_id:sessionId,text:answer.text,at})??runtime.dialogue.get('dialogue_turns',lifecycle.dialogue_id);if(!runtime.dialogue.validTurn(turn)||turn.scope!==scope||turn.reply&&!runtime.dialogue.replyMatches(turn,answer.text))return;
+          if(turn.host_turn_id!=null&&turn.host_turn_id!==String(data.turn))return;
+          if(turn.host_turn_id==null){turn.host_turn_id=String(data.turn);runtime.dialogue.save('dialogue_turns',turn);}
+          let sourceId=runtime.dialogue.replyMatches(turn,answer.text)?turn.reply_source_id:null;
           if(!sourceId){const key='session-reply:'+digest([sessionId,data.turn,answer.text]);sourceId=runtime.ingest({scope,text:answer.text,role:'assistant',command_id:key,source_id:key,provenance:{system:'aurabot',kind:'host_model_reply',speaker_id:'aurabot:bot',delivery_evidence:'completed_session_output_not_delivery'}}).source_id;}
           runtime.dialogue.observeReply({scope,text:answer.text,source_id:sourceId,turn_id:turn.id,session_id:sessionId,host_turn_id:data.turn,binding_verified:true,stage:'completed_session_output_not_delivery',at});
         }

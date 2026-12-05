@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { digest } from '../../../../core/v5-store.js';
 
 const number=value=>Number.isFinite(value)&&value>=0?value:null;
 const sameRoute=(a,b)=>!!a?.provider&&a.provider===b?.provider&&a.model===b?.model;
 const textBlocks=message=>(message?.content??[]).filter(block=>block.type==='text'&&typeof block.text==='string').map(block=>block.text);
+const snapshotText=text=>text.replace(/<\/system-reminder\s*>/gi,tag=>`<\\${tag.slice(1)}`);
+const packetFingerprint=row=>digest([row.context??[],row.dialogue_strategy??null,row.host_context_ids??[]]);
 const inputUsage=usage=>{
   const fresh=number(usage?.inputTokens),cached=number(usage?.cacheReadTokens??0),written=number(usage?.cacheWriteTokens??0);
   return fresh!==null&&cached!==null&&written!==null?fresh+cached+written:null;
@@ -20,7 +23,11 @@ export class HostContextMonitor {
   sessionCandidates(id){if(typeof id!=='string'||!id)return [];return [id,id.startsWith('session-')?id.slice(8):'session-'+id];}
   agent(id){try{for(const candidate of this.sessionCandidates(id)){const agent=this.service('agents')?.get?.(candidate);if(agent)return agent;}return null;}catch{return null;}}
   session(id){try{for(const candidate of this.sessionCandidates(id)){const session=this.isolatedSessions.get(candidate)?.session??this.service('agents')?.get?.(candidate)?.session??this.service('sessions')?.get?.(candidate);if(session)return session;}return null;}catch{return null;}}
-  bindIsolated(session,cap){if(!this.isolatedSessions.has(session.id)&&this.isolatedSessions.size>=4)throw Error('隔离请求数量过多');this.isolatedSessions.set(session.id,{session,cap});}
+  bindIsolated(session,cap){
+    if(!/^thinkstar-panel-evaluation:[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(session?.id??'')||this.agent(session.id))throw Error('隔离验证不能绑定真实宿主会话');
+    if(!this.isolatedSessions.has(session.id)&&this.isolatedSessions.size>=4)throw Error('隔离请求数量过多');this.isolatedSessions.set(session.id,{session,cap});
+  }
+  isIsolated(id){return typeof id==='string'&&this.isolatedSessions.has(id);}
   isolatedCap(id){return this.isolatedSessions.get(this.session(id)?.id??id)?.cap;}
   releaseIsolated(id){this.isolatedSessions.delete(id);this.pending.delete(id);}
   start(){
@@ -91,20 +98,23 @@ export class HostContextMonitor {
       return sizing;
     }catch{return fallback;}
   }
-  prepare(row,{sessionId,chatId,text}){
+  prepare(row,{sessionId,chatId,text,inputContext=null,referenceVersions=[]}){
     if(!this.connected||!sessionId||!text||this.closed)return;
     sessionId=this.session(sessionId)?.id??sessionId;
     const now=this.clock();
     for(const [id,rows]of this.pending){for(const [key,value]of rows)if(now-value.at>30*60000)rows.delete(key);if(!rows.size)this.pending.delete(id);}
     if(!this.pending.has(sessionId))this.pending.set(sessionId,new Map());
-    const rows=this.pending.get(sessionId);rows.set(row.id,{id:row.id,scope:row.scope,chatId,text,at:now});
+    const binding=inputContext?.protocol==='aurabot-input-context/v1'&&typeof inputContext.inputId==='string'&&inputContext.inputId&&inputContext.packetId===row.id&&inputContext.sectionName===`aurabot-input-context:${inputContext.inputId}:${row.id}`&&inputContext.textHash===digest(text)?inputContext:null;
+    // An invalid requested native binding must never silently become body matching.
+    if(inputContext&&!binding)return;
+    const rows=this.pending.get(sessionId);rows.set(row.id,{id:row.id,scope:row.scope,chatId,text,at:now,fingerprint:packetFingerprint(row),referenceVersions:referenceVersions.map(ref=>({...ref})),...(binding?{messageId:binding.inputId,inputContext:{...binding}}:{})});
     while(rows.size>8)rows.delete(rows.keys().next().value);
     while(this.pending.size>32)this.pending.delete(this.pending.keys().next().value);
   }
   live(prepared){
     if(this.closed||!this.active()||this.clock()-prepared.at>30*60000)return null;
     const row=this.load(prepared.id);
-    return row?.scope===prepared.scope&&(row.context?.length||row.dialogue_strategy?.text)&&this.valid(row,prepared.chatId)?row:null;
+    return row?.scope===prepared.scope&&packetFingerprint(row)===prepared.fingerprint&&(row.context?.length||row.dialogue_strategy?.text)&&this.valid(row,prepared.chatId,prepared)?row:null;
   }
   measureRequest(request){
     try{
@@ -125,10 +135,24 @@ export class HostContextMonitor {
         // Historical injected packets also occur in later requests. Only the current user message is binding evidence.
         const latest=(request.messages??[]).filter(message=>message?.source?.kind==='aurabot'&&message.role!=='assistant').at(-1);
         const blocks=latest?textBlocks(latest):[];
+        const snapshot=(request.messages??[]).filter(message=>message?.role==='user'&&message.source?.kind==='runtime-context').at(-1);
+        const included=prepared=>{
+          if(!prepared.inputContext)return blocks.some(text=>text.includes(prepared.text));
+          if(prepared.messageId!==latest?.id||snapshot?.source?.form!=='snapshot'||!Array.isArray(snapshot.source.sections))return false;
+          const sections=snapshot.source.sections.filter(section=>section.name===prepared.inputContext.sectionName);
+          return sections.length===1&&sections[0].text===prepared.text&&digest(sections[0].text)===prepared.inputContext.textHash&&textBlocks(snapshot).some(text=>text.includes(snapshotText(prepared.text)));
+        };
         const measurement=this.measureRequest(request);
-        for(const prepared of rows.values()){
-          const row=this.live(prepared);if(!row||!blocks.some(text=>text.includes(prepared.text)))continue;
-          const receipt={id:randomUUID(),at:this.clock(),stage:'observed_at_dsh_llm_boundary',provider:request.provider,model:request.model,included_ids:[...(row.host_context_ids??[])],window:measurement,completion:'pending',usage:null,isolated_evaluation:!!row.evaluation};
+        const matching=typeof latest?.id==='string'&&latest.id?[...rows.values()].filter(prepared=>(!prepared.messageId||prepared.messageId===latest.id)&&included(prepared)):[];
+        const previouslyBound=matching.filter(prepared=>prepared.messageId===latest.id);
+        const newestAt=Math.max(...matching.map(prepared=>prepared.at));
+        const current=previouslyBound.length?previouslyBound:matching.filter(prepared=>prepared.at===newestAt);
+        // Every packet contains its recall nonce. Ambiguous/copy-pasted packets do not bind old inputs.
+        for(const prepared of current.length===1?current:[]){
+          const row=this.live(prepared);if(!row||!included(prepared))continue;
+          prepared.messageId=latest.id;
+          const receipt={id:randomUUID(),session_id:request.sessionId,message_id:latest.id,at:this.clock(),stage:'observed_at_dsh_llm_boundary',provider:request.provider,model:request.model,included_ids:[...(row.host_context_ids??[])],window:measurement,completion:'pending',usage:null,isolated_evaluation:!!row.evaluation};
+          if(prepared.inputContext)receipt.input_context={protocol:prepared.inputContext.protocol,input_id:prepared.messageId,packet_id:prepared.inputContext.packetId,section_name:prepared.inputContext.sectionName,text_hash:prepared.inputContext.textHash,snapshot_message_id:snapshot.id??null,reference_versions:prepared.referenceVersions.map(ref=>({...ref}))};
           row.request_inclusion='observed_at_dsh_llm_boundary';
           row.host_receipts=[...(row.host_receipts??[]),receipt].slice(-8);this.save(row);
           attempts.push({prepared,receipt});
@@ -165,10 +189,10 @@ export class HostContextMonitor {
       for(const {prepared,receipt}of attempts){
         const row=this.live(prepared);if(!row)continue;
         const target=row.host_receipts?.find(value=>value.id===receipt.id);if(!target)continue;
-        Object.assign(target,{completion,usage,settled_at:this.clock()});
+        Object.assign(target,{completion,usage,settled_at:this.clock(),...(completion==='completed'&&text?{output_digest:digest(text)}:{})});
         // Provider usage belongs to the whole call, never just this memory package.
         row.model_usage=usage;row.model_actual_use='unknown';row.actual_use='unknown';this.save(row);
-        if(completion==='completed'&&text&&!row.evaluation)this.onCompletion({row,prepared,text,completion,usage});
+        if(completion==='completed'&&text&&!row.evaluation)this.onCompletion({row,prepared,text,completion,usage,receipt:target});
       }
       if(completion==='completed')this.summary.completed++;else this.summary.failed++;
       this.summary.last={at:this.clock(),stage:'observed_at_dsh_llm_boundary',completion,usage};

@@ -12,18 +12,22 @@ const open=s=>!['completed','expired','cancelled','observed','abandoned'].includ
 export function safeBoundary(engine){const l=engine.l;return !engine.lock&&!engine.deliveryBusy&&!l.externalPending&&!l.recovery&&!l.queue.some(q=>q.status==='uncertain')&&!l.journal.some(j=>j.status==='executing')&&!l.outbox.some(o=>['sending','queued'].includes(o.state));}
 export function completedWindowRound(l,round){const w=l.contextWindow;if(w&&w.lastCompletedRound!==round.id){w.completed++;w.lastCompletedRound=round.id;}}
 export function chooseWindow(engine,base,{enabled=true,rounds=16,nonce=randomUUID,now=Date.now(),force=false,recoveryStopped=false}={}){
- const l=engine.l;let chosen;
- engine.change(x=>{
+ const l=engine.l,existing=l.contextWindow,count=Number.isInteger(rounds)&&rounds>=8&&rounds<=64?rounds:16;let chosen;
+ if(existing&&existing.base!==base)throw Error('世界生活上下文身份不匹配，保持旧账本并停止');
+ const due=enabled&&(!existing||force&&!!existing.windows.findLast(row=>row.key===existing.key)?.sessionId||existing.epoch===0||existing.completed>=count);
+ const rotate=due&&(safeBoundary(engine)||recoveryStopped&&l.recovery&&!engine.lock&&!engine.deliveryBusy&&!l.externalPending&&!l.journal.some(j=>j.status==='executing')&&!l.outbox.some(o=>['sending','queued'].includes(o.state)));
+ if(existing&&!rotate)return existing.key;
+ const update=x=>{
   let w=x.contextWindow;
   if(w&&w.base!==base)throw Error('世界生活上下文身份不匹配，保持旧账本并停止');
-  if(!w){w=x.contextWindow={version:1,base,key:base,epoch:0,completed:0,windows:[],packet:null};if(x.sessionId)w.windows.push({key:base,sessionId:x.sessionId,legacy:true,at:now});}
-  const count=Number.isInteger(rounds)&&rounds>=8&&rounds<=64?rounds:16;
-  if(enabled&&(safeBoundary(engine)||recoveryStopped&&l.recovery&&!engine.lock&&!engine.deliveryBusy&&!l.externalPending&&!l.journal.some(j=>j.status==='executing')&&!l.outbox.some(o=>['sending','queued'].includes(o.state)))&&(force&&!!w.windows.findLast(row=>row.key===w.key)?.sessionId||w.epoch===0||w.completed>=count)){
+  if(!w){w=x.contextWindow={version:1,base,key:base,epoch:0,completed:0,windows:[],packet:null};if(l.sessionId)w.windows.push({key:base,sessionId:l.sessionId,legacy:true,at:now});}
+  if(rotate){
    const key='cw:'+hash([base,w.epoch+1,nonce()]).slice(0,28);
    w.epoch++;w.key=key;w.completed=0;w.packet=null;w.windows.push({key,at:now,sessionId:null});
   }
   chosen=w.key;
- });
+ };
+ if(typeof engine.changeFields==='function')engine.changeFields(['contextWindow'],update);else engine.change(update);
  return chosen;
 }
 export function windowOwns(l,base,key){const w=l.contextWindow;return w?w.base===base&&key===w.key:key===base;}
@@ -133,7 +137,8 @@ export function windowPrompt(engine,legacy,{identity,visible='',file,now=Date.no
  // Raw history remains in durable ledgers. Only the current bounded task is handed over.
  const packet={window:w.key,epoch:w.epoch,completed:w.completed,mark,snapshot,trace:[text],estimatedTokens:estimateTokens(text)};
  if(file){mkdirSync(dirname(file),{recursive:true});writeFileSync(file+'.tmp',JSON.stringify(packet,null,2)+'\n');renameSync(file+'.tmp',file);}
- engine.change(l=>{l.contextWindow.packet=packet;});
+ if(typeof engine.changeFields==='function')engine.changeFields(['contextWindow'],l=>{l.contextWindow.packet=packet;});
+ else engine.change(l=>{l.contextWindow.packet=packet;});
  // Replace the task snapshot already rendered by buildTaskPrompt; keep all fixed guard rules.
  const rendered=legacy.split('\n\n').map(p=>p.startsWith('本轮任务快照：')?text:visible.includes(p)?'':p).join('\n\n');
  return rendered.includes(mark)?rendered:rendered+'\n\n'+text;

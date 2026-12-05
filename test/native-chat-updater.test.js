@@ -95,3 +95,36 @@ test('purpose repairs archive code and install new helpers before reviewed impor
  assert.equal(fs.readFileSync(path.join(f.data,'purpose/purpose-state.json'),'utf8'),'{"private":"keep-current-state"}');
  assert.ok(!fs.existsSync(path.join(r.backup,'purpose/purpose-state.json')));
 });
+
+test('owner receipt repair accepts exactly its five native destinations and installs its helper before importers after repeated host validation',async()=>{
+ const f=fixture('native-owner-delivery'),targets=['src/chat/hub.js','src/onebot/outbox.js','src/host.js','src/modules/qq-tools/index.js'];
+ for(const name of targets){const file=path.join(f.host,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,'export const before = true;\n');}
+ const helper=path.join(f.host,'src/chat/owner-delivery.js');
+ const transforms=[...targets.map(name=>({area:'host',path:name,transform:()=> 'export const delivered = true;\n'})),{area:'host',path:'src/chat/owner-delivery.js',transform:()=> 'export const helper = true;\n'}];
+ await assert.rejects(updateNativeChat({...f,transforms,apply:true,client:client()}),/validator/);
+ let validations=0;const rename=fs.renameSync;
+ fs.renameSync=(from,to)=>{if(targets.some(name=>to===path.join(f.host,name)))assert.equal(fs.existsSync(helper),true);return rename(from,to);};
+ let receipt;try{receipt=await updateNativeChat({...f,transforms,apply:true,client:client(),validateHost:async()=>{validations++;}});}finally{fs.renameSync=rename;}
+ assert.equal(receipt.changes.length,5);assert.ok(validations>=2);assert.equal(receipt.code_restoration_verified,true);assert.equal(receipt.public_download_verified,true);
+ for(const name of targets)assert.match(fs.readFileSync(path.join(f.host,name),'utf8'),/delivered = true/);
+});
+
+test('owner runtime-context repair requires host safety and installs only its helper and hub after verified recovery',async()=>{
+ const f=fixture('native-owner-runtime-context'),hub=path.join(f.host,'src/chat/hub.js'),helper=path.join(f.host,'src/chat/input-context.js');
+ fs.mkdirSync(path.join(f.data,'chatlog'));fs.writeFileSync(path.join(f.data,'chatlog/history.jsonl'),'synthetic owner history remains');
+ fs.writeFileSync(path.join(f.data,'memory.sqlite'),'synthetic private memory remains');
+ const before=fs.readFileSync(hub),transforms=[
+  {area:'host',path:'src/chat/hub.js',transform:()=>"import './input-context.js';\nexport const inputBound = true;\n"},
+  {area:'host',path:'src/chat/input-context.js',transform:()=> 'export const protocol = "aurabot-input-context/v1";\n'},
+ ];
+ await assert.rejects(updateNativeChat({...f,transforms,apply:true,client:client()}),/input-context.*validator/);
+ assert.deepEqual(fs.readFileSync(hub),before);assert.equal(fs.existsSync(helper),false);
+ let validations=0;const rename=fs.renameSync;
+ fs.renameSync=(from,to)=>{if(to===hub)assert.equal(fs.existsSync(helper),true);return rename(from,to);};
+ let result;try{result=await updateNativeChat({...f,transforms,apply:true,client:client(),validateHost:async()=>{validations++;}});}finally{fs.renameSync=rename;}
+ assert.equal(result.changes.length,2);assert.ok(validations>=2);assert.equal(result.public_download_verified,true);assert.equal(result.code_restoration_verified,true);
+ assert.match(fs.readFileSync(hub,'utf8'),/inputBound = true/);assert.match(fs.readFileSync(helper,'utf8'),/aurabot-input-context\/v1/);
+ assert.equal(fs.readFileSync(path.join(f.data,'chatlog/history.jsonl'),'utf8'),'synthetic owner history remains');
+ assert.equal(fs.readFileSync(path.join(f.data,'memory.sqlite'),'utf8'),'synthetic private memory remains');
+ assert.ok(!fs.existsSync(path.join(result.backup,'chatlog/history.jsonl')));assert.ok(!fs.existsSync(path.join(result.backup,'memory.sqlite')));
+});
