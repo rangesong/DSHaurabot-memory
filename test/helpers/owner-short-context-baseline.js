@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {reviewedNativeQzoneBaseline} from '../../scripts/lib/native-qzone-patch.js';
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
 import {OWNER_SHORT_CONTEXT_PATCH,patchOwnerShortContext} from '../../scripts/lib/owner-short-context-patch.js';
@@ -9,6 +10,7 @@ function once(source,before,after){assert.equal(source.split(before).length,2,'R
 // Only remove this one reviewed forward patch. Older and unknown inputs retain
 // the callers' existing version/hash refusal behavior; no private backup is read.
 export function ownerShortContextBaseline(source){
+ source=reviewedNativeQzoneBaseline(source,'modules/memory/memory.js');
  if(sha(source)!==OWNER_SHORT_CONTEXT_PATCH.after_sha256)return source;
  const patch=fs.readFileSync(new URL('../../scripts/lib/owner-short-context-patch.js',import.meta.url),'utf8').replaceAll('\r\n','\n');
  const helper=patch.match(/const helper=String.raw`([\s\S]*?)`;/)?.[1];assert.ok(helper,'Exact reviewed helper literal is required');
